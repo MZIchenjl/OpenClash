@@ -72,13 +72,32 @@
         refresh_http = setInterval(HTTP.runcheck, ocRandomInterval(INTERVAL.HTTP_CHECK_MIN, INTERVAL.HTTP_CHECK_MAX));
     }
 
-    function startUnlockInterval() {
+    var unlock_timers = {};
+
+    function stopUnlockTimers() {
+        Object.keys(unlock_timers).forEach(function(key) {
+            clearTimeout(unlock_timers[key]);
+            delete unlock_timers[key];
+        });
+    }
+
+    // Periodic checks run on staggered per-service timers so they never fire as one batch.
+    function startUnlockTimers() {
+        stopUnlockTimers();
         if (!unlock_view || unlock_gear) return;
-        if (refresh_unlock) clearInterval(refresh_unlock);
-        refresh_unlock = setInterval(function() {
-            if (!unlock_view || unlock_gear || Object.keys(unlock_find_keys).length || unlock_xhr) return;
-            run_unlock_check();
-        }, ocRandomInterval(INTERVAL.UNLOCK_CHECK_MIN, INTERVAL.UNLOCK_CHECK_MAX));
+        var keys = UNLOCK_SERVICES.map(function(s) { return s.key; }).filter(unlock_is_selected);
+        keys.forEach(function(key, i) {
+            var tick = function() {
+                delete unlock_timers[key];
+                if (!unlock_view || unlock_gear) return;
+                if (!Object.keys(unlock_find_keys).length && !unlock_xhrs[key]) {
+                    run_unlock_check([key], false, true);
+                }
+                unlock_timers[key] = setTimeout(tick, ocRandomInterval(INTERVAL.UNLOCK_CHECK_MIN, INTERVAL.UNLOCK_CHECK_MAX));
+            };
+            var first = Math.round((i + 1) * ocRandomInterval(INTERVAL.UNLOCK_CHECK_MIN, INTERVAL.UNLOCK_CHECK_MAX) / keys.length);
+            unlock_timers[key] = setTimeout(tick, first);
+        });
     }
 
     function startIpInterval() {
@@ -92,18 +111,17 @@
 
     function clearAllIntervals() {
         if (refresh_http) { clearInterval(refresh_http); refresh_http = null; }
-        if (refresh_unlock) { clearInterval(refresh_unlock); refresh_unlock = null; }
+        stopUnlockTimers();
         if (refresh_ip) { clearInterval(refresh_ip); refresh_ip = null; }
     }
 
     function abortAllRequests() {
         if (ipCheckXHR) { try { ipCheckXHR.abort(); } catch(e) {} ipCheckXHR = null; }
         if (httpCheckXHR) { try { httpCheckXHR.abort(); } catch(e) {} httpCheckXHR = null; }
-        if (unlock_xhr) { try { unlock_xhr.abort(); } catch(e) {} unlock_xhr = null; }
+        unlock_abort_checks();
     }
 
     var refresh_http;
-    var refresh_unlock;
     var refresh_ip;
     var ipCheckXHR = null;
     var httpCheckXHR = null;
@@ -336,7 +354,7 @@
         } else {
             dot.className = 'myip-status-dot testing';
             dot.title = '<%:Testing...%>';
-            lat.textContent = '--';
+            lat.innerHTML = '<span class="loading-spinner"></span>';
             lat.className = 'myip-latency';
         }
     }
@@ -344,26 +362,15 @@
     let random = parseInt(Math.random() * 100000000);
     let IP = {
         get: (url, type) =>
-            fetch(url, { method: 'GET' }).then((resp) => {
+            ApiCredentialManager.fetch(url, { method: 'GET', ocAllowInvalid: true, ocPriority: 3, ocInspect: false }).then((resp) => {
                 if (type === 'text')
                     return Promise.all([resp.ok, resp.status, resp.text(), resp.headers]);
                 else {
                     return Promise.all([resp.ok, resp.status, resp.json(), resp.headers]);
                 }
             }).then(([ok, status, data, headers]) => {
-                if (ok) {
-                    let json = {
-                        ok,
-                        status,
-                        data,
-                        headers
-                    }
-                    return json;
-                } else {
-                    throw new Error(JSON.stringify(json.error));
-                }
-            }).catch(error => {
-                throw error;
+                if (!ok) throw new Error('HTTP ' + status);
+                return { ok, status, data, headers };
             }),
         parseIPIpip: (ip, elID) => {
             const v4 = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]\\d|\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]\\d|\\d)){3}';
@@ -376,16 +383,22 @@
                 return ip;
             })();
 
-            fetch(`https://api.ip.sb/geoip/${anonymizedIp}`, {
+            ApiCredentialManager.fetch(`https://api.ip.sb/geoip/${anonymizedIp}`, {
             referrerPolicy: 'no-referrer-when-downgrade',
+            ocAllowInvalid: true,
+            ocPriority: 3,
+            ocInspect: false
             }).then(r => r.json())
             .then(resp => {
                 if ( resp.country && resp.country != '' && resp.isp && resp.isp != '' ) {
                     $$.getElementById(elID).innerHTML = resp.country + ' ' + resp.isp;
                 }
                 else {
-                    fetch(`https://qqwry.api.skk.moe/${anonymizedIp}`, {
+                    ApiCredentialManager.fetch(`https://qqwry.api.skk.moe/${anonymizedIp}`, {
                     referrerPolicy: 'no-referrer-when-downgrade',
+                    ocAllowInvalid: true,
+                    ocPriority: 3,
+                    ocInspect: false
                     }).then(r => r.json())
                     .then(resp => {
                         if ( resp.geo.indexOf('skk.moe') == -1 ) {
@@ -394,9 +407,9 @@
                         else {
                             $$.getElementById(elID).innerHTML = 'Unknown';
                         }
-                    })
+                    }).catch(function() {})
                 }
-            })
+            }).catch(function() {})
         },
         getPcolIP: () => {
             document.querySelectorAll('script[data-pcol]').forEach(function(el) {
@@ -409,9 +422,7 @@
             script.src = 'https://whois.pconline.com.cn/ipJson.jsp?z=' + random;
             window.IPCallBack = function(data) {
                 if (data && data.ip) {
-                    if (localStorage.getItem('privacy_my_ip') != 'true') {
-                        $$.getElementById('ip-pcol').innerHTML = data.ip;
-                    }
+                    $$.getElementById('ip-pcol').innerHTML = localStorage.getItem('privacy_my_ip') == 'true' ? '***.***.***.***' : data.ip;
                     var geo = [];
                     if (data.pro) geo.push(data.pro);
                     if (data.city) geo.push(data.city);
@@ -428,41 +439,39 @@
         getIpipIP: () => {
             IP.get(`https://myip.ipip.net?z=${random}`, 'text')
             .then(resp => {
+                if (!resp || !resp.data) return;
                 const ipMatch = resp.data.match(/当前 IP：([0-9A-Fa-f:.]+)/);
                 const geoMatch = resp.data.match(/来自于：(.+)/);
 
                 if (ipMatch && geoMatch) {
-                    if (localStorage.getItem('privacy_my_ip') != 'true') {
-                        $$.getElementById('ip-ipip').innerHTML = ipMatch[1];
-                    }
+                    $$.getElementById('ip-ipip').innerHTML = localStorage.getItem('privacy_my_ip') == 'true' ? '***.***.***.***' : ipMatch[1];
                     $$.getElementById('ip-ipip-geo').innerHTML = geoMatch[1].trim();
                     addTitleOnOverflow();
                 }
-            })
+            }).catch(function() {})
         },
         getIpifyIP: () => {
             IP.get(`https://api.ipify.org/?format=json&z=${random}`, 'json')
             .then(resp => {
-                if (localStorage.getItem('privacy_my_ip') != 'true') {
-                    $$.getElementById('ip-ipify').innerHTML = resp.data.ip;
-                };
+                if (!resp || !resp.data) return;
+                $$.getElementById('ip-ipify').innerHTML = localStorage.getItem('privacy_my_ip') == 'true' ? '***.***.***.***' : resp.data.ip;
                 return resp.data.ip;
             })
             .then(ip => {
-                IP.parseIPIpip(ip, 'ip-ipify-geo');
-                addTitleOnOverflow();
-            })
+                if (ip) {
+                    IP.parseIPIpip(ip, 'ip-ipify-geo');
+                    addTitleOnOverflow();
+                }
+            }).catch(function() {})
         },
         getIpsbIP: () => {
-            fetch(`https://api.ip.sb/geoip?z=${random}`)
+            ApiCredentialManager.fetch(`https://api.ip.sb/geoip?z=${random}`, { ocAllowInvalid: true, ocPriority: 3, ocInspect: false })
                 .then(response => response.json())
                 .then(data => {
-                    if (localStorage.getItem('privacy_my_ip') != 'true') {
-                        $$.getElementById('ip-ipsb').innerHTML = data.ip;
-                    };
+                    $$.getElementById('ip-ipsb').innerHTML = localStorage.getItem('privacy_my_ip') == 'true' ? '***.***.***.***' : data.ip;
                     $$.getElementById('ip-ipsb-geo').innerHTML = `${data.country} ${data.isp}`;
                     addTitleOnOverflow();
-                })
+                }).catch(function() {})
         }
     };
 
@@ -510,7 +519,7 @@
             svcDomains.forEach(function(d) { domainToSvc[d.domain] = d.svc; });
 
             if (httpCheckXHR) { try { httpCheckXHR.abort(); } catch(e) {} httpCheckXHR = null; }
-            var xhr = new XMLHttpRequest();
+            var xhr = ApiCredentialManager.xhr({ ocAllowInvalid: true, ocPriority: 2, ocLane: 'stream', ocInspect: false });
             xhr.open('GET', '/cgi-bin/luci/admin/services/openclash/website_check?domains=' + domainParam, true);
             xhr.timeout = 0;
             var lastIndex = 0;
@@ -559,7 +568,7 @@
         { key: 'discovery', name: 'Discovery Plus', short: 'Discovery+', icon: 'oc-icon-brand-warnerbros', iconClass: 'ic-discovery' },
         { key: 'disney', name: 'Disney Plus', short: 'Disney+', icon: 'oc-icon-brand-disney', iconClass: 'ic-disney' },
         { key: 'gemini', name: 'Gemini', icon: 'oc-icon-brand-gemini', iconClass: 'ic-gemini' },
-        { key: 'google', name: 'Google', icon: 'oc-icon-brand-google', iconClass: 'ic-google' },
+        { key: 'google', name: 'Google Service', icon: 'oc-icon-brand-google', iconClass: 'ic-google' },
         { key: 'hbo_max', name: 'HBO Max', icon: 'oc-icon-brand-hbomax', iconClass: 'ic-hbomax' },
         { key: 'netflix', name: 'Netflix', icon: 'oc-icon-brand-netflix', iconClass: 'ic-netflix' },
         { key: 'openai', name: 'OpenAI', icon: 'oc-icon-brand-openai', iconClass: 'ic-openai' },
@@ -572,8 +581,8 @@
     var ACCESS_SLOTS = ['baidu', '163', 'github', 'youtube'];
     var unlock_view = false;
     var unlock_gear = false;
-    var unlock_xhr = null;
-    var unlock_xhr_keys = [];
+    var unlock_xhrs = {};
+    var unlock_pending = {};
     var unlock_dom = null;
     var unlock_results = {};
     var unlock_find_keys = {};
@@ -602,7 +611,7 @@
     } catch (e) {}
 
     function unlock_load_services() {
-        var xhr = new XMLHttpRequest();
+        var xhr = ApiCredentialManager.xhr({ ocAllowInvalid: true, ocPriority: 2 });
         xhr.open('GET', '/cgi-bin/luci/admin/services/openclash/unlock_services', true);
         xhr.timeout = 10000;
         xhr.onloadend = function() {
@@ -654,6 +663,11 @@
                 ribbon: card.querySelector('.myip-unlock-ribbon'),
                 spark: document.getElementById('spark-' + slot)
             };
+            unlock_dom[slot].ribbon.addEventListener('click', function() {
+                var key = card.getAttribute('data-svc');
+                if (!key || unlock_pending[key]) return;
+                run_unlock_check([key], true);
+            });
         });
         unlock_watch_region_layout();
         return unlock_dom;
@@ -716,19 +730,12 @@
             d.spark.appendChild(btn);
         });
         unlock_set_find_buttons();
+        unlock_sync_ribbons();
     }
 
-    function unlock_set_unlock_icon(gear) {
-        var lock = document.getElementById('unlock-icon-lock');
-        var cog = document.getElementById('unlock-icon-gear');
-        if (!lock || !cog) return;
-        if (gear) {
-            lock.classList.add('oc-hidden');
-            cog.classList.remove('oc-hidden');
-        } else {
-            lock.classList.remove('oc-hidden');
-            cog.classList.add('oc-hidden');
-        }
+    function unlock_set_gear_icon(on) {
+        var icon = document.getElementById('unlock-gear-icon');
+        if (icon) icon.classList.toggle('oc-gear-on', !!on);
     }
 
     var unlock_gear_list = [];
@@ -773,6 +780,8 @@
 
     var unlock_drag_key = null;
     var unlock_drag_target = null;
+    var unlock_drag_y = null;
+    var unlock_scroll_timer = null;
     var unlock_touch_start = null;
     var unlock_touch_timer = null;
     var unlock_touch_row = null;
@@ -795,6 +804,11 @@
         });
         unlock_drag_key = null;
         unlock_drag_target = null;
+        unlock_drag_y = null;
+        if (unlock_scroll_timer) {
+            clearInterval(unlock_scroll_timer);
+            unlock_scroll_timer = null;
+        }
         if (unlock_touch_timer) {
             clearTimeout(unlock_touch_timer);
             unlock_touch_timer = null;
@@ -853,10 +867,24 @@
         if (!listEl) return;
         var rect = listEl.getBoundingClientRect();
         if (clientY - rect.top < 24 && listEl.scrollTop > 0) {
-            listEl.scrollTop -= 6;
+            listEl.scrollTop -= 10;
         } else if (rect.bottom - clientY < 24 && listEl.scrollTop + listEl.clientHeight < listEl.scrollHeight) {
-            listEl.scrollTop += 6;
+            listEl.scrollTop += 10;
         }
+    }
+
+    // Timer driven so the list keeps scrolling while the pointer rests near an edge.
+    function unlock_gear_scroll_tick() {
+        var listEl = document.getElementById('myip-unlock-gear-list');
+        if (!listEl || !unlock_drag_key || unlock_drag_y === null) return;
+        var before = listEl.scrollTop;
+        unlock_gear_autoscroll(unlock_drag_y);
+        if (listEl.scrollTop !== before) unlock_gear_indicator_at(unlock_drag_y);
+    }
+
+    function unlock_gear_scroll_start() {
+        if (unlock_scroll_timer) return;
+        unlock_scroll_timer = setInterval(unlock_gear_scroll_tick, 50);
     }
 
     function unlock_gear_touch_begin(row, touch) {
@@ -870,7 +898,9 @@
             unlock_touch_dragging = true;
             unlock_drag_key = key;
             unlock_drag_target = null;
+            unlock_drag_y = unlock_touch_start.y;
             row.classList.add('dragging');
+            unlock_gear_scroll_start();
             if (navigator.vibrate) navigator.vibrate(50);
         }, 500);
     }
@@ -901,10 +931,11 @@
                 unlock_drag_key = key;
                 unlock_drag_target = null;
                 row.classList.add('dragging');
+                unlock_gear_scroll_start();
             }
             me.preventDefault();
+            unlock_drag_y = me.clientY;
             unlock_gear_indicator_at(me.clientY);
-            unlock_gear_autoscroll(me.clientY);
         };
         var onUp = function() {
             document.removeEventListener('mousemove', onMove);
@@ -924,7 +955,7 @@
         if (selected.length !== 4) return;
         var ok = panel.querySelector('.myip-gear-ok');
         ok.disabled = true;
-        var xhr = new XMLHttpRequest();
+        var xhr = ApiCredentialManager.xhr({ ocAllowInvalid: true, ocPriority: 1 });
         xhr.open('POST', '/cgi-bin/luci/admin/services/openclash/unlock_services', true);
         xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
         xhr.timeout = 15000;
@@ -943,7 +974,7 @@
             }
             unlock_services = selected;
             unlock_save_services();
-            ocToast('<%:Saved successfully%>', 'success');
+            ocToast('<%:Saved%>', 'success');
             unlock_apply_view(true);
             run_unlock_check(null, true);
         };
@@ -964,53 +995,22 @@
             var row = document.createElement('div');
             row.className = 'myip-gear-row';
             row.setAttribute('data-key', svc.key);
-            row.draggable = !touchPrimary;
             row.innerHTML = '<label class="myip-gear-left"><input type="checkbox" data-key="' + svc.key + '">' +
                 '<span class="myip-gear-state"></span>' +
                 '<svg class="myip-card-icon ' + svc.iconClass + '"><use href="#' + svc.icon + '"/></svg>' +
                 '<span class="myip-gear-name">' + svc.name + '</span></label>' +
                 '<span class="myip-gear-grip"><svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><circle cx="9" cy="6" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="18" r="1.5"/></svg></span>';
-            if (touchPrimary) {
-                row.querySelector('.myip-gear-grip').addEventListener('mousedown', function(e) {
-                    if (e.button !== 0) return;
-                    e.preventDefault();
-                    unlock_gear_mouse_begin(row, e);
-                });
-            }
+            row.addEventListener('mousedown', function(e) {
+                if (e.button !== 0) return;
+                if (touchPrimary && !(e.target.closest && e.target.closest('.myip-gear-grip'))) return;
+                unlock_gear_mouse_begin(row, e);
+            });
             unlock_gear_rows[svc.key] = row;
             listEl.appendChild(row);
         });
         panel.addEventListener('change', function(e) {
             if (!e.target || e.target.type !== 'checkbox') return;
             unlock_sync_gear(panel);
-        });
-        panel.addEventListener('dragstart', function(e) {
-            var row = e.target && e.target.closest ? e.target.closest('.myip-gear-row') : null;
-            if (!row) return;
-            unlock_drag_key = row.getAttribute('data-key');
-            unlock_drag_target = null;
-            row.classList.add('dragging');
-            if (e.dataTransfer) {
-                e.dataTransfer.effectAllowed = 'move';
-                try { e.dataTransfer.setData('text/plain', unlock_drag_key); } catch (err) {}
-            }
-        });
-        panel.addEventListener('dragover', function(e) {
-            if (!unlock_drag_key) return;
-            e.preventDefault();
-            if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-            var row = e.target && e.target.closest ? e.target.closest('.myip-gear-row') : null;
-            if (!row) return;
-            var rect = row.getBoundingClientRect();
-            unlock_gear_set_indicator(row.getAttribute('data-key'), e.clientY > rect.top + rect.height / 2);
-        });
-        panel.addEventListener('drop', function(e) {
-            if (!unlock_drag_key) return;
-            e.preventDefault();
-            unlock_gear_drop();
-        });
-        panel.addEventListener('dragend', function() {
-            unlock_gear_drag_clear();
         });
         panel.addEventListener('touchstart', function(e) {
             if (e.touches.length !== 1) return;
@@ -1023,8 +1023,8 @@
             var touch = e.touches[0];
             if (unlock_touch_dragging) {
                 e.preventDefault();
+                unlock_drag_y = touch.clientY;
                 unlock_gear_indicator_at(touch.clientY);
-                unlock_gear_autoscroll(touch.clientY);
                 return;
             }
             if (!unlock_touch_start || unlock_touch_moved) return;
@@ -1069,6 +1069,48 @@
         d.ribbon.title = title;
     }
 
+    // In-flight checks show the ellipsis marker unless quiet (periodic), which keeps
+    // the last marker; the busy flag lives in an attribute as className is rewritten.
+    function unlock_render_ribbon(d, key) {
+        var quiet = unlock_pending[key] === 'quiet';
+        if (unlock_pending[key] && !quiet) {
+            d.ribbon.setAttribute('data-busy', '');
+            unlock_set_ribbon(d, 'rib-t', 'dots', '<%:Testing...%>');
+            return;
+        }
+        d.ribbon.removeAttribute('data-busy');
+        var r = unlock_results[key];
+        if (!r) {
+            unlock_set_ribbon(d, 'rib-n', 'dash', quiet ? '<%:Testing...%>' : '<%:Not Tested%>');
+            return;
+        }
+        var st = Number(r.st) || 0;
+        var text, state, icon;
+        if (st === 2) {
+            text = '<%:Unlocked%>';
+            state = 'rib-g';
+            icon = 'check';
+        } else if (st === 1) {
+            text = (key === 'netflix') ? '<%:Originals Only%>' : '<%:Not Unlocked%>';
+            state = 'rib-p';
+            icon = 'question';
+        } else {
+            text = '<%:Test failed%>';
+            state = 'rib-r';
+            icon = 'cross';
+        }
+        var regionName = (st !== 0 && r.region) ? String(r.region).toUpperCase() : '';
+        unlock_set_ribbon(d, state, icon, quiet ? '<%:Testing...%>' : text + (regionName ? ' · ' + regionName : ''));
+    }
+
+    function unlock_sync_ribbons() {
+        var dom = unlock_init_dom();
+        ACCESS_SLOTS.forEach(function(slot) {
+            var d = dom[slot];
+            unlock_render_ribbon(d, d.card.getAttribute('data-svc'));
+        });
+    }
+
     function unlock_set_region(d, region) {
         d.region.textContent = region;
         d.region.classList.toggle('oc-hidden', !region);
@@ -1080,7 +1122,10 @@
         var range = document.createRange();
         range.selectNodeContents(d.node);
         var rects = range.getClientRects();
-        if (!rects.length) return;
+        if (!rects.length) {
+            d.region.style.left = '';
+            return;
+        }
         var top = rects[0].top;
         var right = rects[0].right;
         for (var i = 1; i < rects.length; i++) {
@@ -1088,8 +1133,8 @@
             if (rects[i].right > right) right = rects[i].right;
         }
         var parentLeft = d.region.parentNode.getBoundingClientRect().left;
-        var left = Math.round(right - parentLeft + 2);
-        var card = d.region.closest('.myip-main-card');
+        var left = Math.round(right - parentLeft + 5);
+        var card = d.region.closest('.myip-check-item');
         if (card) {
             var maxLeft = Math.floor(card.getBoundingClientRect().right - d.region.offsetWidth - 4 - parentLeft);
             if (left > maxLeft) left = maxLeft;
@@ -1140,38 +1185,27 @@
         if (i < 0) return;
         var d = unlock_init_dom()[ACCESS_SLOTS[i]];
         var r = unlock_results[key];
+        unlock_render_ribbon(d, key);
         if (!r) {
             d.node.textContent = '--';
             d.node.className = 'myip-unlock-node-name';
             unlock_set_region(d, '');
-            unlock_set_ribbon(d, 'rib-n', 'dash', '<%:Not Tested%>');
             return;
         }
         var st = Number(r.st) || 0;
-        var text, cls, rib, icon;
+        var cls;
         if (st === 2) {
-            text = '<%:Unlocked%>';
             cls = 'myip-latency-fast';
-            rib = 'rib-g';
-            icon = 'check';
         } else if (st === 1) {
-            text = (key === 'netflix') ? '<%:Originals Only%>' : '<%:Not Unlocked%>';
             cls = 'myip-latency-mid';
-            rib = 'rib-p';
-            icon = 'question';
         } else {
-            text = '<%:Test failed%>';
             cls = 'myip-latency-slow';
-            rib = 'rib-r';
-            icon = 'cross';
         }
         var regionName = (st !== 0 && r.region) ? String(r.region).toUpperCase() : '';
-        var region = UNLOCK_REGION_CODES[regionName] || regionName;
-        var full = text + (regionName ? ' · ' + regionName : '');
-        d.node.textContent = r.node ? r.node : text;
+        var region = st === 0 ? 'N/A' : (UNLOCK_REGION_CODES[regionName] || regionName);
+        d.node.textContent = r.node || '--';
         d.node.className = 'myip-unlock-node-name' + (r.node ? '' : ' ' + cls);
         unlock_set_region(d, region);
-        unlock_set_ribbon(d, rib, icon, full);
     }
 
     function unlock_render_all() {
@@ -1179,37 +1213,104 @@
         syncCardHeights();
     }
 
-    function unlock_set_pending(key) {
+    function unlock_set_pending(key, spinner, quiet) {
         var i = unlock_slot_index(key);
         if (i < 0) return;
         var d = unlock_init_dom()[ACCESS_SLOTS[i]];
-        d.node.innerHTML = '<span class="loading-spinner"></span><%:Testing...%>';
-        d.node.className = 'myip-unlock-node-name';
-        unlock_set_region(d, '');
-        unlock_set_ribbon(d, 'rib-t', 'dots', '<%:Testing...%>');
+        if (spinner) {
+            d.node.innerHTML = '<span class="loading-spinner"></span><%:Testing...%>';
+            d.node.className = 'myip-unlock-node-name';
+            unlock_set_region(d, '');
+        }
+        unlock_pending[key] = quiet ? 'quiet' : true;
+        unlock_render_ribbon(d, key);
     }
 
-    function run_unlock_check(services, manual) {
+    function unlock_abort_checks() {
+        Object.keys(unlock_xhrs).forEach(function(key) {
+            var xhr = unlock_xhrs[key];
+            delete unlock_xhrs[key];
+            delete unlock_pending[key];
+            try { xhr.abort(); } catch (e) {}
+        });
+        unlock_sync_ribbons();
+    }
+
+    function unlock_is_failed(key) {
+        var r = unlock_results[key];
+        return (Number(r && r.st) || 0) === 0;
+    }
+
+    function unlock_notify_failure(keys, manual) {
+        if (!manual || !keys.every(unlock_is_failed)) return;
+        if (keys.some(function(key) { return unlock_xhrs[key]; })) return;
+        ocToast('<%:Unlock check failed, please check the network and try again%>', 'error');
+    }
+
+    // Services that failed are retried once, one parallel request each.
+    function unlock_retry_failed(keys, manual, list, quiet) {
+        var left = keys.length;
+        keys.forEach(function(key) {
+            if (unlock_xhrs[key]) { left--; return; }
+            unlock_set_pending(key, manual || !unlock_results[key], quiet);
+            var xhr = ApiCredentialManager.xhr({ ocAllowInvalid: true, ocPriority: 1, ocLane: 'stream', ocInspect: false });
+            xhr.open('GET', '/cgi-bin/luci/admin/services/openclash/unlock_check?service=' + encodeURIComponent(key), true);
+            xhr.timeout = 90000;
+            xhr.onloadend = function() {
+                if (unlock_xhrs[key] === xhr) {
+                    delete unlock_xhrs[key];
+                    delete unlock_pending[key];
+                    unlock_sync_ribbons();
+                }
+                // A newer request owns the service, so its own callback does the rendering.
+                if (unlock_view && !unlock_xhrs[key]) {
+                    var res = null;
+                    if (xhr.status === 200) {
+                        var lines = (xhr.responseText || '').split('\n');
+                        for (var c = lines.length - 1; c >= 0 && !res; c--) {
+                            var line = lines[c].trim();
+                            if (line.charAt(0) !== '{') continue;
+                            try {
+                                var parsed = JSON.parse(line);
+                                if (parsed && parsed.service === key) res = parsed;
+                            } catch (e) {}
+                        }
+                    }
+                    if (res) {
+                        unlock_results[key] = { st: Number(res.st) || 0, region: res.region || '', node: res.node || '', ts: Date.now() };
+                        unlock_save_results();
+                    }
+                    unlock_render(key);
+                }
+                left--;
+                if (left || !unlock_view) return;
+                syncCardHeights();
+                unlock_notify_failure(list, manual);
+            };
+            xhr.send();
+            unlock_xhrs[key] = xhr;
+        });
+        unlock_sync_ribbons();
+    }
+
+    function run_unlock_check(services, manual, quiet) {
         if (!unlock_view) return;
-        var list = (services && services.length) ? services : UNLOCK_SERVICES.map(function(s) { return s.key; }).filter(unlock_is_selected);
-        if (!list.length) return;
-        var prev = unlock_xhr;
-        var prevKeys = unlock_xhr_keys;
-        unlock_xhr = null;
-        unlock_xhr_keys = list;
-        if (prev) {
-            (prevKeys || []).forEach(function(key) {
-                if (list.indexOf(key) < 0) unlock_render(key);
-            });
-            try { prev.abort(); } catch (e) {}
+        var list = (services && services.length) ? services.slice() : UNLOCK_SERVICES.map(function(s) { return s.key; }).filter(unlock_is_selected);
+        if (services && services.length) {
+            list = list.filter(function(key) { return !unlock_xhrs[key]; });
+        } else {
+            var dropped = Object.keys(unlock_xhrs).filter(function(key) { return list.indexOf(key) < 0; });
+            unlock_abort_checks();
+            dropped.forEach(unlock_render);
         }
+        if (!list.length) return;
         list.forEach(function(key) {
-            if (manual || !unlock_results[key]) unlock_set_pending(key);
+            unlock_set_pending(key, manual || !unlock_results[key], quiet);
         });
 
-        var xhr = new XMLHttpRequest();
+        var xhr = ApiCredentialManager.xhr({ ocAllowInvalid: true, ocPriority: 1, ocLane: 'stream', ocInspect: false });
         var url = '/cgi-bin/luci/admin/services/openclash/unlock_check';
-        if (services && services.length === 1) url += '?service=' + encodeURIComponent(services[0]);
+        if (list.length === 1) url += '?service=' + encodeURIComponent(list[0]);
         xhr.open('GET', url, true);
         xhr.timeout = 90000;
         var lastIndex = 0;
@@ -1229,6 +1330,7 @@
                 try { obj = JSON.parse(line); } catch (e) { continue; }
                 if (!obj || !obj.service || list.indexOf(obj.service) < 0) continue;
                 got[obj.service] = true;
+                delete unlock_pending[obj.service];
                 unlock_results[obj.service] = { st: obj.st, region: obj.region || '', node: obj.node || '', ts: Date.now() };
                 unlock_save_results();
                 if (unlock_view) unlock_render(obj.service);
@@ -1236,9 +1338,12 @@
         };
 
         xhr.onloadend = function() {
-            if (unlock_xhr !== xhr) return;
-            unlock_xhr = null;
-            unlock_xhr_keys = [];
+            if (unlock_xhrs[list[0]] !== xhr) return;
+            list.forEach(function(key) {
+                delete unlock_xhrs[key];
+                delete unlock_pending[key];
+            });
+            unlock_sync_ribbons();
             if (!unlock_view) return;
             list.forEach(function(key) {
                 if (!got[key]) {
@@ -1248,16 +1353,17 @@
             });
             unlock_save_results();
             syncCardHeights();
-            var anyOk = false;
-            list.forEach(function(key) {
-                var r = unlock_results[key];
-                if (r && (Number(r.st) || 0) !== 0) anyOk = true;
-            });
-            if (!anyOk && manual) ocToast('<%:Unlock check failed, please check the network and try again%>', 'error');
+            var failed = list.filter(unlock_is_failed);
+            if (failed.length) {
+                unlock_retry_failed(failed, manual, list, quiet);
+                return;
+            }
+            unlock_notify_failure(list, manual);
         };
 
         xhr.send();
-        unlock_xhr = xhr;
+        list.forEach(function(key) { unlock_xhrs[key] = xhr; });
+        unlock_sync_ribbons();
     }
 
     function unlock_auto_reason_text() {
@@ -1297,8 +1403,8 @@
             if (choice !== 'start') return;
             unlock_find_keys[key] = true;
             unlock_set_find_buttons();
-            unlock_set_pending(key);
-            var xhr = new XMLHttpRequest();
+            unlock_set_pending(key, true);
+            var xhr = ApiCredentialManager.xhr({ ocAllowInvalid: true, ocPriority: 1, ocLane: 'stream', ocInspect: false });
             xhr.open('GET', '/cgi-bin/luci/admin/services/openclash/manual_stream_unlock_test?type=' + encodeURIComponent(UNLOCK_SERVICES[i].name) + '&result=1', true);
             xhr.timeout = 300000;
             xhr.onloadend = function() {
@@ -1314,6 +1420,7 @@
                         } catch (e) {}
                     }
                 }
+                delete unlock_pending[key];
                 if (res) {
                     unlock_results[key] = { st: Number(res.st) || 0, region: res.region || '', node: res.node || '', ts: Date.now() };
                     unlock_save_results();
@@ -1327,7 +1434,7 @@
                 } else {
                     if (unlock_view) {
                         unlock_render(key);
-                        ocToast('<%:Something Wrong While Testing...%>', 'error');
+                        ocToast('<%:Test failed%>', 'error');
                     }
                 }
                 delete unlock_find_keys[key];
@@ -1337,9 +1444,24 @@
         });
     }
 
+    // Gear panel height tracks the card grid so switching views does not resize the page.
+    function unlock_sync_gear_height() {
+        var panel = unlock_gear_dom();
+        var dom = unlock_init_dom();
+        var cards = ACCESS_SLOTS.map(function(slot) { return dom[slot].card; });
+        var cardsHidden = cards[0].style.display === 'none';
+        var panelHidden = panel.classList.contains('oc-hidden');
+        if (!panelHidden) panel.classList.add('oc-hidden');
+        if (cardsHidden) cards.forEach(function(card) { card.style.display = ''; });
+        var h = Math.round(document.querySelector('.myip-check-list').getBoundingClientRect().height);
+        if (cardsHidden) cards.forEach(function(card) { card.style.display = 'none'; });
+        if (!panelHidden) panel.classList.remove('oc-hidden');
+        panel.style.height = h + 'px';
+    }
+
     function unlock_enter_gear() {
         unlock_gear = true;
-        if (refresh_unlock) { clearInterval(refresh_unlock); refresh_unlock = null; }
+        stopUnlockTimers();
         var panel = unlock_gear_dom();
         var listEl = panel.querySelector('.myip-gear-list');
         var selected = unlock_slots();
@@ -1351,20 +1473,15 @@
             listEl.appendChild(unlock_gear_rows[key]);
         });
         unlock_sync_gear(panel);
+        unlock_sync_gear_height();
         var dom = unlock_init_dom();
         ACCESS_SLOTS.forEach(function(slot) {
             dom[slot].card.style.display = 'none';
         });
         panel.classList.remove('oc-hidden');
-        unlock_set_unlock_icon(true);
+        unlock_set_gear_icon(true);
         var title = document.getElementById('myip-check-title');
         if (title) title.textContent = '<%:Unlock Services%>';
-        var icon = document.getElementById('unlock-icon');
-        if (icon) {
-            icon.classList.add('oc-unlock-on');
-            var t = icon.querySelector('title');
-            if (t) t.textContent = '<%:Unlock Services%>';
-        }
         syncCardHeights();
     }
 
@@ -1372,10 +1489,18 @@
         if (!unlock_view) {
             unlock_apply_view(true);
             run_unlock_check();
-        } else if (!unlock_gear) {
-            unlock_enter_gear();
         } else {
             unlock_apply_view(false);
+        }
+        return false;
+    }
+
+    function toggle_unlock_gear_by_icon(svgElement) {
+        if (unlock_gear) {
+            unlock_apply_view(true);
+        } else {
+            if (!unlock_view) unlock_apply_view(true);
+            unlock_enter_gear();
         }
         return false;
     }
@@ -1385,11 +1510,7 @@
         unlock_gear = false;
         unlock_gear_drag_clear();
         localStorage.setItem('myip_unlock_view', unlock_view ? 'true' : 'false');
-        var prev = unlock_xhr;
-        unlock_xhr = null;
-        unlock_xhr_keys = [];
-        if (prev) { try { prev.abort(); } catch (e) {} }
-
+        unlock_abort_checks();
         var dom = unlock_init_dom();
         var title = document.getElementById('myip-check-title');
         var icon = document.getElementById('unlock-icon');
@@ -1397,8 +1518,9 @@
 
         if (unlock_view) {
             if (mainCard) mainCard.classList.add('oc-unlock-view');
-            unlock_set_unlock_icon(false);
+            unlock_set_gear_icon(false);
             unlock_gear_dom().classList.add('oc-hidden');
+            unlock_gear_dom().style.height = '';
             if (title) title.textContent = '<%:Unlock Check%>';
             if (icon) {
                 icon.classList.add('oc-unlock-on');
@@ -1411,12 +1533,13 @@
             unlock_render_all();
             unlock_set_find_buttons();
             unlock_load_services();
-            startUnlockInterval();
+            startUnlockTimers();
         } else {
-            if (refresh_unlock) { clearInterval(refresh_unlock); refresh_unlock = null; }
+            stopUnlockTimers();
             if (mainCard) mainCard.classList.remove('oc-unlock-view');
-            unlock_set_unlock_icon(false);
+            unlock_set_gear_icon(false);
             unlock_gear_dom().classList.add('oc-hidden');
+            unlock_gear_dom().style.height = '';
             if (title) title.textContent = '<%:Access Check%>';
             if (icon) {
                 icon.classList.remove('oc-unlock-on');
@@ -1582,7 +1705,7 @@
 
     function get_router_ip_info() {
         if (ipCheckXHR) { try { ipCheckXHR.abort(); } catch(e) {} ipCheckXHR = null; }
-        var xhr = new XMLHttpRequest();
+        var xhr = ApiCredentialManager.xhr({ ocAllowInvalid: true, ocPriority: 1, ocLane: 'stream', ocInspect: false });
         xhr.open('GET', '/cgi-bin/luci/admin/services/openclash/myip_check', true);
         xhr.timeout = 35000;
         var lastIndex = 0;
@@ -1719,23 +1842,15 @@
 
     function refresh_myip(svgElement) {
         clearAllIntervals();
+        reset_display();
 
         if (use_router_mode) {
             get_router_ip_info();
         } else {
-            if (localStorage.getItem('privacy_my_ip') === 'true') {
-                $$.getElementById('ip-ipip-geo').innerHTML = '';
-                $$.getElementById('ip-ipsb-geo').innerHTML = '';
-                $$.getElementById('ip-pcol-geo').innerHTML = '';
-                $$.getElementById('ip-ipify-geo').innerHTML = '';
-                $$.getElementById('ip-ipip').innerHTML = '***.***.***.***';
-                $$.getElementById('ip-ipsb').innerHTML = '***.***.***.***';
-                $$.getElementById('ip-pcol').innerHTML = '***.***.***.***';
-                $$.getElementById('ip-ipify').innerHTML = '***.***.***.***';
-            }
             myip_Load();
         }
         if (!unlock_view) {
+            ACCESS_SLOTS.forEach(function(svc) { updateCheckCard(svc, 'testing'); });
             HTTP.runcheck();
         } else if (!unlock_gear) {
             run_unlock_check(null, true);
@@ -1743,7 +1858,7 @@
 
         startHttpInterval();
         startIpInterval();
-        startUnlockInterval();
+        startUnlockTimers();
 
         return false;
     }
@@ -1786,6 +1901,7 @@
     window.addEventListener('resize', function() {
         syncCardHeights();
         unlock_schedule_align();
+        if (unlock_gear) unlock_sync_gear_height();
     });
 
     window.addEventListener('beforeunload', function() {
@@ -1806,7 +1922,7 @@
             startHttpInterval();
             HTTP.runcheck();
         } else {
-            startUnlockInterval();
+            startUnlockTimers();
         }
         startIpInterval();
         if (localStorage.getItem('privacy_my_ip') !== 'true') {

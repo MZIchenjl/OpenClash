@@ -124,8 +124,9 @@ if grep -Fq 'Efan Account' "$luci_page"; then
 fi
 version_json=$(curl --max-time 20 -sS -c "$luci_cookie" -b "$luci_cookie" \
   "http://127.0.0.1:$LUCI_HTTP_PORT/cgi-bin/luci/admin/services/openclash/update")
-printf '%s' "$version_json" | grep -Fq '0.47.165-x365-v5'
-printf '%s' "$version_json" | grep -Fq 'alpha-g58b45c52-x365-v5'
+. "$SCRIPT_DIR/../../luci-app-openclash/root/usr/share/openclash/build-info"
+printf '%s' "$version_json" | grep -Fq "$OPENCLASH_BUILD_ID"
+printf '%s' "$version_json" | grep -Fq "$MIHOMO_BUILD_ID"
 cleanup_luci_test
 trap - EXIT HUP INT TERM
 

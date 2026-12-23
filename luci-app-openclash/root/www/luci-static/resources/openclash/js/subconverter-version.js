@@ -1,3 +1,4 @@
+// Backend version checker shared by the settings/upload CBI fields and dialogs.
 // Guard: skip if already loaded (handles multi-template page loads)
 ocGuard: { if (window.ocSubconverterLoaded) break ocGuard; window.ocSubconverterLoaded = true; }
 (function(window, document) {
@@ -153,7 +154,7 @@ ocGuard: { if (window.ocSubconverterLoaded) break ocGuard; window.ocSubconverter
 			}, timeoutMs);
 		}
 
-		return fetch(versionURL, {
+		return ApiCredentialManager.fetch(versionURL, {
 			method: 'GET',
 			mode: 'cors',
 			credentials: 'omit',
@@ -162,7 +163,10 @@ ocGuard: { if (window.ocSubconverterLoaded) break ocGuard; window.ocSubconverter
 			headers: {
 				'Accept': 'text/plain, */*'
 			},
-			signal: controller ? controller.signal : undefined
+			signal: controller ? controller.signal : undefined,
+			ocAllowInvalid: true,
+			ocPriority: 3,
+			ocInspect: false
 		}).then(function(response) {
 			if (!response.ok) {
 				throw new Error('HTTP ' + response.status);
@@ -200,14 +204,17 @@ ocGuard: { if (window.ocSubconverterLoaded) break ocGuard; window.ocSubconverter
 			}, timeoutMs);
 		}
 
-		return fetch(proxyURL + separator + 'url=' + encodeURIComponent(versionURL), {
+		return ApiCredentialManager.fetch(proxyURL + separator + 'url=' + encodeURIComponent(versionURL), {
 			method: 'GET',
 			credentials: 'same-origin',
 			cache: 'no-store',
 			headers: {
 				'Accept': 'application/json'
 			},
-			signal: controller ? controller.signal : undefined
+			signal: controller ? controller.signal : undefined,
+			ocAllowInvalid: true,
+			ocPriority: 3,
+			ocInspect: false
 		}).then(function(response) {
 			if (!response.ok) throw new Error('HTTP ' + response.status);
 			return response.json();

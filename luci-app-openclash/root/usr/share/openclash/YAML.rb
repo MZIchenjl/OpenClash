@@ -21,40 +21,203 @@ module YAML
 		puts Time.new.strftime("%Y-%m-%d %H:%M:%S") + " [Tip] " + "#{info}"
 	end
 
+	def self.subscription_status(filename, key_names = nil)
+		return 'EMPTY' if File.zero?(filename)
+
+		subscription_value_status(config_document(filename, key_names: key_names))
+	rescue StandardError
+		'INVALID'
+	end
+
+	def self.subscription_value_status(value)
+		return 'EMPTY' if value == {}
+		return 'INVALID' if config_section_error(value)
+
+		proxies = value['proxies']
+		providers = value['proxy-providers']
+		return 'NO_PROXIES' if (proxies.nil? || proxies.empty?) && (providers.nil? || providers.empty?)
+		'OK'
+	end
+
+	def self.config_section_error(value)
+		invalid = 'Load Config File Failed'
+		return invalid unless value.is_a?(Hash) && !value.empty?
+
+		proxies = value.fetch('proxies', [])
+		providers = value.fetch('proxy-providers', {})
+		groups = value.fetch('proxy-groups', [])
+		# A provider-only subscription can leave proxies blank, or vice versa.
+		proxies = [] if proxies.nil? && providers.is_a?(Hash) && !providers.empty?
+		providers = {} if providers.nil? && proxies.is_a?(Array) && !proxies.empty?
+		return invalid unless proxies.is_a?(Array) && providers.is_a?(Hash) && groups.is_a?(Array)
+
+		valid_name = ->(name) { name.is_a?(String) && !name.strip.empty? }
+		valid_type = ->(entry) { entry.is_a?(Hash) && valid_name.call(entry['type']) }
+		proxies.each do |node|
+			return invalid unless valid_type.call(node) && valid_name.call(node['name'])
+		end
+		groups.each do |group|
+			return invalid unless valid_type.call(group) && valid_name.call(group['name'])
+			%w[proxies use].each do |key|
+				members = group.fetch(key, [])
+				return invalid unless members.is_a?(Array) && members.all?(&valid_name)
+			end
+		end
+		return invalid unless providers.all? { |name, provider| valid_name.call(name) && valid_type.call(provider) }
+		nil
+	end
+
+	# Validate the downloaded subscription and apply local node filters from one parse.
+	# FILTER separates a failed filter from a bad subscription in the shell caller.
+	def self.prepare_subscription(filename, include_pattern = '', exclude_pattern = '')
+		return 'EMPTY' if File.zero?(filename)
+
+		normalize_subscription_tags(filename)
+		value = config_document(filename)
+		status = subscription_value_status(value)
+		return status unless status == 'OK'
+		return 'OK' if include_pattern.empty? && exclude_pattern.empty?
+
+		begin
+			include_re = Regexp.new(include_pattern, Regexp::IGNORECASE) unless include_pattern.empty?
+			exclude_re = Regexp.new(exclude_pattern, Regexp::IGNORECASE) unless exclude_pattern.empty?
+			removed = {}
+			value['proxies']&.delete_if do |node|
+				name = node['name']
+				removed[name] = true if (include_re && !include_re.match?(name)) || exclude_re&.match?(name)
+			end
+			value['proxy-groups']&.each do |group|
+				group['proxies'] = group['proxies'].reject { |name| removed[name] } if group['proxies']
+			end
+			value['proxy-providers']&.each_value do |provider|
+				provider['filter'] = '(?i)' + include_pattern if include_re
+				provider['exclude-filter'] = '(?i)' + exclude_pattern if exclude_re
+			end
+			return 'FILTER' unless subscription_value_status(value) == 'OK'
+			dump(value, filename)
+		rescue StandardError
+			return 'FILTER'
+		end
+		'OK'
+	rescue StandardError
+		'INVALID'
+	end
+
+	# Psych ignores the custom !<str> tag and coerces 001/NO to numbers/booleans, while the core
+	# reads it as a string; normalize it before parsing so both agree.
+	def self.normalize_subscription_tags(filename)
+		data = File.binread(filename)
+		return unless data.include?('!<str> ')
+		File.binwrite(filename, data.gsub('!<str> ', '!!str '))
+	end
+
+	AGE_HEADER = "-----BEGIN AGE ENCRYPTED FILE-----".freeze
+
+	# Parse exactly one document before an upload, edit or UCI replacement.
+	def self.config_document(filename, secret: nil, key_names: nil)
+		require 'date'
+		data = File.read(filename, mode: 'r:bom|utf-8')
+		data = decrypt_config(data, filename, secret, key_names) if data.start_with?(AGE_HEADER)
+		stream = YAML.parse_stream(config_text(data))
+		return unless stream.children.size == 1
+
+		# Unquoted listen addresses and IPv6 literals are strings, not Ruby symbols.
+		doc = stream.children.first
+		# Psych otherwise resolves names such as NO and 001 to booleans or numbers.
+		anchors = {}
+		resolve = ->(item) { item.alias? ? anchors.fetch(item.anchor) : item }
+		keep_name = lambda do |item|
+			item = resolve.call(item)
+			next unless item.scalar? && item.plain && !item.tag
+			item.quoted = true unless item.value.empty? || item.value.match?(/\A(?:~|null)\z/i)
+		end
+		provider_maps = {}
+		keep_providers = lambda do |item|
+			item = resolve.call(item)
+			next if provider_maps[item]
+			provider_maps[item] = true
+			if item.sequence?
+				item.children.each(&keep_providers)
+			elsif item.mapping?
+				item.children.each_slice(2) do |key, entries|
+					key = resolve.call(key)
+					if key.scalar? && key.plain && key.value == '<<'
+						keep_providers.call(entries)
+					else
+						keep_name.call(key)
+					end
+				end
+			end
+		end
+		doc.each do |node|
+			anchors[node.anchor] = node if !node.alias? && node.respond_to?(:anchor) && node.anchor
+			node.quoted = true if node.scalar? && node.plain && !node.tag && node.value.start_with?(':')
+			next unless node.mapping?
+			seen = {}
+			node.children.each_slice(2) do |key, value|
+				key = resolve.call(key)
+				next unless key.scalar?
+				return if seen.key?(key.value)
+				seen[key.value] = true
+				case key.value
+				when 'name', 'psk'
+					keep_name.call(value)
+				when 'proxies', 'use'
+					value = resolve.call(value)
+					value.children.each(&keep_name) if value.sequence?
+				when 'proxy-providers'
+					keep_providers.call(value)
+				end
+			end
+		end
+		loader = Psych::ClassLoader::Restricted.new(%w[Date Time], [])
+		Psych::Visitors::ToRuby.new(Psych::ScalarScanner.new(loader), loader).accept(doc)
+	rescue StandardError
+		nil
+	end
+
+	def self.valid_config_upload?(filename, secret, key_name = nil)
+		value = config_document(filename, secret: secret, key_names: key_name)
+		return false if config_section_error(value)
+
+		keys = %w[proxies proxy-providers rules rule-providers proxy-groups mode port listeners dns tun external-controller]
+		value.keys.any? { |key| key.is_a?(String) && (keys.include?(key) || key.end_with?('-port')) }
+	end
+
+	def self.decrypt_config(content, filename, secret, key_names)
+		secrets = if secret
+			[secret]
+		else
+			Array(key_names || filename).flat_map { |name| find_age_keys_for_filename(name)[:secrets] }.uniq
+		end
+		secrets.each do |key|
+			next if key.to_s.strip.empty?
+			begin
+				plain = decrypt_content_with_secret(key, content)
+				return plain if plain && !plain.empty? && !plain.start_with?(AGE_HEADER)
+			rescue StandardError
+				next
+			end
+		end
+		raise "Encrypted file: decryption failed for [#{filename}]"
+	end
+
 	def self.load_file(filename, *args, **kwargs)
+		key_names = kwargs.delete(:key_names)
 		secret = nil
 		if kwargs.key?(:secret)
 			secret = kwargs.delete(:secret)
 		end
+		# unsafe_load falls back to false, an empty document has to read as nil
+		kwargs[:fallback] = nil unless kwargs.key?(:fallback)
 
 		header = File.binread(filename, 512).to_s
+		# A file without a document is an empty mapping, only a real document keeps its type
+		return {} if header.empty?
 
-		if header.include?("BEGIN AGE ENCRYPTED FILE")
+		if header.start_with?(AGE_HEADER)
 			yaml_content = File.read(filename, mode: "r:bom|utf-8")
-			if secret && secret.to_s.strip != ""
-				decrypted = decrypt_content_with_secret(secret.to_s, yaml_content)
-				if decrypted && !decrypted.empty? && !decrypted.include?("BEGIN AGE ENCRYPTED FILE")
-					return fix_and_load(decrypted, *args, **kwargs)
-				else
-					raise "Decrypted content empty or still encrypted: [#{filename}]"
-				end
-			end
-
-			keys = find_age_keys_for_filename(filename)
-			last_error = nil
-			(keys[:secrets] || []).each do |sec|
-				begin
-					decrypted = decrypt_content_with_secret(sec, yaml_content)
-					if decrypted && !decrypted.empty? && !decrypted.include?("BEGIN AGE ENCRYPTED FILE")
-						return fix_and_load(decrypted, *args, **kwargs)
-					end
-				rescue => e
-					last_error = e.message
-				end
-			end
-
-			detail = last_error ? "#{last_error}" : ""
-			raise "Encrypted file: decryption failed for [#{filename}]: [#{detail}]"
+			return fix_and_load(decrypt_config(yaml_content, filename, secret, key_names), *args, **kwargs)
 		end
 
 		base64, short_id, protocol_param = File.open(filename, "r:bom|utf-8") do |io|
@@ -62,14 +225,16 @@ module YAML
 		end
 
 		if base64 || protocol_param
-			fix_and_load(File.read(filename, mode: "r:bom|utf-8"), *args, **kwargs)
+			result = fix_and_load(File.read(filename, mode: "r:bom|utf-8"), *args, **kwargs)
+			result.nil? ? {} : result
 		elsif short_id
 			fixed = File.open(filename, "r:bom|utf-8") { |io| fix_short_id_text(io) }
 			begin
-				load(fixed, *args, **kwargs)
+				result = load(fixed, *args, **kwargs)
 			rescue => e
 				raise "fix short-id values type failed: #{e.message}"
 			end
+			result.nil? ? {} : result
 		else
 			result = File.open(filename, "r:bom|utf-8") do |io|
 				load(io, *args, **kwargs)
@@ -77,12 +242,13 @@ module YAML
 			if result.nil? || result == false
 				result = fix_and_load(File.read(filename, mode: "r:bom|utf-8"), *args, **kwargs)
 			end
-			result
+			# comments or '---' carry no document either
+			result.nil? ? {} : result
 		end
 	end
 
 	# The pipeline loads the same large file repeatedly, cache it by mtime/size.
-	def self.load_file_cached(filename, cache_file, *args, **kwargs)
+	def self.load_file_cached(filename, cache_file)
 		if File.exist?(cache_file)
 			begin
 				entry = Marshal.load(File.binread(cache_file))
@@ -95,7 +261,9 @@ module YAML
 			end
 		end
 
-		value = load_file(filename, *args, **kwargs)
+		# Keep node and provider names identical to those accepted during import.
+		value = config_document(filename)
+		raise 'Load Config File Failed' unless value.is_a?(Hash)
 		cache_write(filename, value, cache_file)
 		value
 	end
@@ -110,17 +278,12 @@ module YAML
 		end
 	end
 
+	# Writing nil/false would blank the file, a failed load must never reach that path
 	def self.dump(obj, io = nil, **options)
 		if obj.nil? || obj == false
-			target = ""
-			if io.is_a?(String)
-				target = " [#{io}]"
-			elsif io && io.respond_to?(:path)
-				target = " [#{io.path}]"
-			elsif options.key?(:filename)
-				target = " [#{options[:filename]}]"
-			end
-			raise "YAML.dump: refusing to write nil/false config content#{target} (previous load may have failed)"
+			target = io.is_a?(String) ? io : (io.respond_to?(:path) ? io.path : options[:filename])
+			LOG_WARN('Skip Writing Empty Config Content' + (target ? "【#{target}】" : ''))
+			return nil
 		end
 
 		if io.is_a?(String)
@@ -258,7 +421,12 @@ module YAML
 		first_line = input.each_line.find { |l| !l.strip.empty? } || ""
 		return input if !first_line.strip.match?(/\A[A-Za-z0-9+\/=]+\z/)
 		out, status = popen_stream(["base64", "-d"], input)
-		status.success? ? out : input
+		return input unless status.success?
+		decoded = out.force_encoding(Encoding::UTF_8)
+		# a plain YAML scalar such as null or true is also valid base64 alphabet;
+		# decoded binary that is not UTF-8 text has to keep the original content
+		return input unless decoded.valid_encoding? && !decoded.include?("\0")
+		decoded
 	rescue Errno::ENOENT
 		input
 	end
@@ -297,23 +465,22 @@ module YAML
 
 	def self.find_age_keys_for_filename(filename)
 		keys = age_keys
-		publics = []
-		secrets = []
+		file = File.basename(filename)
+		name = file.sub(/\.ya?ml\z/i, '')
+		return keys[name] if keys.key?(name)
 
-		[File.basename(filename), File.basename(filename, File.extname(filename))].uniq.each do |n|
-			entry = keys[n]
-			next if entry.nil?
+		return keys[file] if keys.key?(file) && !File.file?("/etc/openclash/config/#{file}.yaml")
+		{ publics: [], secrets: [] }
+	end
 
-			publics.concat(entry[:publics])
-			secrets.concat(entry[:secrets])
-		end
-		{ publics: publics, secrets: secrets }
+	def self.age_core_path
+		"/etc/openclash/core/clash_meta"
 	end
 
 	def self.decrypt_content_with_secret(secret, content)
 		# Clear injection-detection env vars to prevent OIX GuardStartup from
 		# killing the child process (e.g. LD_PRELOAD set by opkg upgrade)
-		cmd = ['/etc/openclash/core/clash_meta', 'age', 'decrypt', secret, '-', '-']
+		cmd = [age_core_path, 'age', 'decrypt', secret, '-', '-']
 		old_ld_preload = ENV.delete('LD_PRELOAD')
 		old_ld_audit = ENV.delete('LD_AUDIT')
 		old_dyld = ENV.delete('DYLD_INSERT_LIBRARIES')
@@ -330,7 +497,7 @@ module YAML
 	end
 
 	def self.encrypt_content_with_public(public, content)
-		cmd = ['/etc/openclash/core/clash_meta', 'age', 'encrypt', public, '-', '-']
+		cmd = [age_core_path, 'age', 'encrypt', public, '-', '-']
 		old_ld_preload = ENV.delete('LD_PRELOAD')
 		old_ld_audit = ENV.delete('LD_AUDIT')
 		old_dyld = ENV.delete('DYLD_INSERT_LIBRARIES')
@@ -364,17 +531,29 @@ module YAML
 	#   Input:  short-id: "1600e237"  -> Output: short-id: "1600e237"
 	#   Input:  short-id: null        -> Output: short-id: ""
 
-	def self.fix_and_load(yaml_content, *args, **kwargs)
+	def self.config_text(yaml_content)
 		yaml_content = decode64(yaml_content)
 		# Fix bare protocol-param values that break YAML parsing (e.g. "1.2.3.4:8080#test")
 		yaml_content.gsub!(/^(\s*protocol-param:\s+)([^\s"'][^"\n\r]*[#:][^"\n\r]*)$/, '\1"\2"')
-		return load(yaml_content, *args, **kwargs) unless yaml_content.include?('short-id:')
+		yaml_content.include?('short-id:') ? fix_short_id_text(yaml_content) : yaml_content
+	end
 
-		begin
-			load(fix_short_id_text(yaml_content), *args, **kwargs)
-		rescue => e
-			raise "fix short-id values type failed: #{e.message}"
+	def self.fix_and_load(yaml_content, *args, **kwargs)
+		load(config_text(yaml_content), *args, **kwargs)
+	end
+
+	def self.yaml_double_quote(text)
+		escaped = text.to_s.gsub(/[\\"\x00-\x1f\x7f]/) do |char|
+			case char
+			when '\\' then '\\\\'
+			when '"' then '\\"'
+			when "\n" then '\\n'
+			when "\r" then '\\r'
+			when "\t" then '\\t'
+			else '\\x' + char.ord.to_s(16).rjust(2, '0')
+			end
 		end
+		"\"#{escaped}\""
 	end
 
 	def self.quote_short_id_scalar(value)
@@ -384,16 +563,16 @@ module YAML
 		if v.start_with?("'")
 			if (m = v.match(/\A'((?:[^']|'')*)'(\s+#.*)?\z/))
 				inner = m[1].gsub("''", "'")
-				return "\"#{inner.gsub(/["\\]/) { |c| "\\#{c}" }}\"#{m[2]}"
+				return yaml_double_quote(inner) + m[2].to_s
 			end
 			return value
 		end
 		return value if v.start_with?('"')
 		return value if v =~ /[:{}\[\],|>]/
 		if (m = v.match(/\A(\S+)(\s+#.*)?\z/))
-			"\"#{m[1].gsub('"', '\\"')}\"#{m[2]}"
+			yaml_double_quote(m[1]) + m[2].to_s
 		else
-			"\"#{v.gsub('"', '\\"')}\""
+			yaml_double_quote(v)
 		end
 	end
 
@@ -933,9 +1112,10 @@ module YAML
 			end
 		when :append_array
 			if base.is_a?(Array) && value.is_a?(Array)
+				items = deep_dup(value)
 				base_dup = base.dup
-				deep_dup(value).each { |v| base_dup.delete(v) }
-				base_dup + deep_dup(value)
+				items.each { |v| base_dup.delete(v) }
+				base_dup.concat(items)
 			elsif base.is_a?(Hash) && value.is_a?(Hash)
 				merge_hash(base, value, prepend: false)
 			else
@@ -1093,9 +1273,9 @@ module YAML
 	# not listed is rejected; the inspected arguments never take part in the check
 	OVERWRITE_NODES = %i[
 		AND ARGS ATTRASGN BEGIN BLOCK BLOCK_PASS BREAK CALL CASE CASE3 CONST DASGN DOT2 DOT3
-		DREGX DSTR DVAR EVSTR FALSE FCALL HASH IF IN ITER LAMBDA LASGN LIST LIT LVAR MASGN
-		NEXT NIL NOT OP_ASGN1 OP_ASGN2 OP_ASGN_AND OP_ASGN_OR OPCALL OR RESBODY RESCUE SCOPE
-		STR SYM TRUE UNLESS WHEN ZLIST
+		DREGX DSTR DVAR EVSTR FALSE FCALL FLOAT HASH IF IMAGINARY IN INTEGER ITER LAMBDA LASGN LIST LIT LVAR MASGN
+		NEXT NIL NOT OP_ASGN1 OP_ASGN2 OP_ASGN_AND OP_ASGN_OR OPCALL OR RATIONAL REGX RESBODY RESCUE SCOPE
+		STR SYM TRUE UNLESS VCALL WHEN ZLIST
 	].freeze
 
 	OVERWRITE_METHODS = %w(
@@ -1223,9 +1403,10 @@ module YAML
 
 		begin
 			yaml_data = load(File.read(yaml_file))
+			# An empty module file is a valid empty block, a non mapping body is invalid
 			if yaml_data.is_a?(Hash)
 				value = overwrite(value, yaml_data)
-			else
+			elsif yaml_data
 				LOG_WARN('Invalid YAML Override format, skipped...')
 			end
 		rescue ::Exception => e
@@ -1330,8 +1511,8 @@ module YAML
 	end
 
 	# Only a single call to an allowed helper with quoted arguments is accepted; in double quoted
-	# arguments $NAME and ${NAME} expand from the environment and every other character stays
-	# literal, in single quoted arguments nothing is expanded
+	# arguments $NAME and ${NAME} expand from the environment, \$ keeps a literal $, $$ is kept
+	# as-is and every other character stays literal, in single quoted arguments nothing is expanded
 	def self.overwrite_parse_line(line)
 		length = line.length
 		position = 0
@@ -1364,7 +1545,9 @@ module YAML
 	end
 
 	def self.overwrite_expand_env(text)
-		text.gsub(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/) do
+		text.gsub(/\\\$|\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/) do |match|
+			next '$' if match == '\$'
+			next match if match == '$$'
 			ENV[Regexp.last_match(1) || Regexp.last_match(2)].to_s
 		end
 	end
@@ -1381,6 +1564,12 @@ module YAML
 		overwrite_eval(value, statement)
 	end
 
+	# An empty module file means nothing to apply, it must not clear the keys it points at
+	def self.overwrite_load(path)
+		value = load_file(path)
+		value.is_a?(Hash) && !value.empty? ? value : nil
+	end
+
 	def self.overwrite_statement(fn, args)
 		path = args[1]
 		a3 = args[2]
@@ -1391,17 +1580,17 @@ module YAML
 		when 'ruby_edit'
 			"Value#{path} = #{a3}"
 		when 'ruby_cover'
-			"if File.exist?(#{a3.inspect}) then value_1 = YAML.load_file(#{a3.inspect}); if not #{a4.inspect}.empty? then Value#{path} = value_1[#{a4.inspect}] else Value#{path} = value_1 end else if not #{a4.inspect}.empty? then Value.delete(#{a4.inspect}); end; end"
+			"if File.exist?(#{a3.inspect}) then value_1 = YAML.overwrite_load(#{a3.inspect}); if value_1 then if not #{a4.inspect}.empty? then Value#{path} = value_1[#{a4.inspect}] else Value#{path} = value_1 end end else if not #{a4.inspect}.empty? then Value.delete(#{a4.inspect}); end; end"
 		when 'ruby_merge'
-			"if File.exist?(#{a3.inspect}) then value_1 = YAML.load_file(#{a3.inspect}); if not Value#{path} then Value#{path} = {}; end; if value_1#{a4} && value_1#{a4}.is_a?(Hash) then Value#{path}.merge!(value_1#{a4}) end end"
+			"if File.exist?(#{a3.inspect}) then value_1 = YAML.overwrite_load(#{a3.inspect}); if value_1 then if not Value#{path} then Value#{path} = {}; end; if value_1#{a4} && value_1#{a4}.is_a?(Hash) then Value#{path}.merge!(value_1#{a4}) end end end"
 		when 'ruby_uniq'
 			"if Value#{path} then Value#{path} = Value#{path}.uniq; end"
 		when 'ruby_merge_hash'
 			"if not Value#{path} then Value#{path} = {}; end; Value#{path}.merge!({#{a3}})"
 		when 'ruby_arr_add_file'
-			"if File.exist?(#{a4.inspect}) then value_1 = YAML.load_file(#{a4.inspect}); if not Value#{path} or Value#{path}.nil? then Value#{path} = []; end; if value_1#{a5} && value_1#{a5}.is_a?(Array) then idx = [#{a3}.to_i, 0].max; idx = [idx, Value#{path}.length].min; value_1#{a5}.reverse.each{|x| Value#{path}.insert(idx,x); idx += 1}; Value#{path} = Value#{path}.uniq end end"
+			"if File.exist?(#{a4.inspect}) then value_1 = YAML.overwrite_load(#{a4.inspect}); if value_1 then if not Value#{path} or Value#{path}.nil? then Value#{path} = []; end; if value_1#{a5} && value_1#{a5}.is_a?(Array) then idx = [#{a3}.to_i, 0].max; idx = [idx, Value#{path}.length].min; value_1#{a5}.reverse.each{|x| Value#{path}.insert(idx,x); idx += 1}; Value#{path} = Value#{path}.uniq end end end"
 		when 'ruby_arr_head_add_file'
-			"if File.exist?(#{a3.inspect}) then value_1 = YAML.load_file(#{a3.inspect}); if not Value#{path} or Value#{path}.nil? then Value#{path} = []; end; if value_1#{a4} && value_1#{a4}.is_a?(Array) then Value#{path} = (value_1#{a4} + Value#{path}).uniq else Value#{path} = Value#{path}.uniq end end"
+			"if File.exist?(#{a3.inspect}) then value_1 = YAML.overwrite_load(#{a3.inspect}); if value_1 then if not Value#{path} or Value#{path}.nil? then Value#{path} = []; end; if value_1#{a4} && value_1#{a4}.is_a?(Array) then Value#{path} = (value_1#{a4} + Value#{path}).uniq else Value#{path} = Value#{path}.uniq end end end"
 		when 'ruby_arr_insert'
 			"if not Value#{path} or Value#{path}.nil? then Value#{path} = []; end; idx = [#{a3}.to_i, 0].max; idx = [idx, Value#{path}.length].min; Value#{path} = Value#{path}.insert(idx, #{a4.inspect}).uniq"
 		when 'ruby_arr_insert_hash'

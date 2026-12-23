@@ -81,8 +81,7 @@ OpenWrt 系统时区固定为 `Asia/Shanghai`（UTC+8），页面选择的订阅
 导入操作只写 Docker 命名卷，不写实机，也不修改原始 tar 文件：
 
 ```sh
-./import-snapshot.sh \
-  /Users/kirin/Downloads/openclash-openwrt-snapshots/openwrt.mzi.red-20260812-readonly/openclash-state.tar.gz
+./import-snapshot.sh /path/to/openclash-state.tar.gz
 ./smoke-test.sh
 ```
 

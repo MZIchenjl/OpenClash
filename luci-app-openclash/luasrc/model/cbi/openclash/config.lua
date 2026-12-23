@@ -15,24 +15,51 @@ bold_off = [[</strong>]]
 align_mid = [[<p align="center">]]
 align_mid_off = [[</p>]]
 
-function default_config_set(f)
-	local cf = fs.uci_get_config("config", "config_path")
+local function default_config_path(f)
+	local cf = uci:get("openclash", "config", "config_path")
 	if cf == "/etc/openclash/config/"..f or not cf or cf == "" or not fs.isfile(cf) then
 		if CHIF == "1" and cf == "/etc/openclash/config/"..f then
 			return
 		end
-		local fis = fs.glob("/etc/openclash/config/*")[1]
-		if fis ~= nil then
-			fcf = fs.basename(fis)
-			if fcf then
-				uci:set("openclash", "config", "config_path", "/etc/openclash/config/"..fcf)
-				uci:commit("openclash")
+		local fis
+		for _, name in ipairs(fs.listdir("/etc/openclash/config/")) do
+			if fs.isfile("/etc/openclash/config/" .. name) then
+				fis = name
+				break
 			end
-		else
-			uci:set("openclash", "config", "config_path", "/etc/openclash/config/config.yaml")
-			uci:commit("openclash")
 		end
+		return "/etc/openclash/config/" .. (fis or "config.yaml")
 	end
+end
+
+local function default_config_set(f)
+	local path = default_config_path(f)
+	if path and uci:set("openclash", "config", "config_path", path) then
+		uci:commit("openclash")
+	end
+end
+
+local function remove_config(name)
+	local dir = "/etc/openclash/config/"
+	local path = dir .. name
+	local staged = fs.upload_path(dir)
+	if not staged then return false end
+	if not os.rename(path, staged) then fs.unlink(staged); return false end
+	local saved = fs.commit_config_change(uci, function()
+		local replacement = default_config_path(name)
+		if replacement and not uci:set("openclash", "config", "config_path", replacement) then return false end
+		return fs.config_refs(path, nil, uci)
+	end)
+	if not saved then
+		os.rename(staged, path)
+		return false
+	end
+	fs.unlink(staged)
+	local history = fs.detached_config_history(name)
+	if history then fs.unlink(history) end
+	fs.unlink("/etc/openclash/" .. name)
+	SYS.call("/etc/init.d/openclash reload cron >/dev/null 2>&1")
+	return true
 end
 
 ful = SimpleForm("upload", translate("Config Manage"), nil)
@@ -47,104 +74,144 @@ o.cfgvalue = function(self, section)
 end
 
 local dir, fd, clash
+local conf = fs.uci_get_config("config", "config_path")
+if not conf or conf == "" then conf = "/etc/openclash/config/config.yaml" end
 dir = "/etc/openclash/config/"
 proxy_pro_dir="/etc/openclash/proxy_provider/"
 rule_pro_dir="/etc/openclash/rule_provider/"
-backup_dir="/tmp/"
+local backup_file, backup_error, backup_complete
+local backup_size = 0
+local upload_dirs = {config = dir, ["proxy-provider"] = proxy_pro_dir, ["rule-provider"] = rule_pro_dir}
+local upload, upload_type, upload_name, upload_error
+
+local function validate_upload(stage)
+	if upload_type == "editor" then
+		upload_error = fs.prepare_config_edit(conf, stage)
+	else
+		upload_error = fs.prepare_config_upload(dir .. upload_name, stage)
+	end
+	return upload_error
+end
 
 HTTP.setfilehandler(
 	function(meta, chunk, eof)
-		local fp = HTTP.formvalue("file_type")
+		if upload_error then return end
+		if upload then
+			upload:write(chunk, eof)
+			return
+		end
+
+		local fp = HTTP.formvalue("file_type", true)
+		local editing = meta and meta.name == "oc_editor_content"
+		if backup_file and (backup_complete or fp ~= "backup-file" or editing) then
+			backup_error = true
+			return
+		end
+		if editing or upload_dirs[fp] then
+			if not meta or not chunk then return end
+			upload_type = editing and "editor" or fp
+			upload_name = meta.file
+			if not editing then
+				if not fs.is_safe_filename(upload_name) then
+					upload_error = translate("upload file error.")
+					return
+				end
+			end
+			upload = fs.stage_upload(editing and conf or (upload_dirs[fp] .. upload_name))
+			if not upload then upload_error = translate("upload file error."); return end
+			upload:write(chunk, eof)
+			return
+		end
+
 		if not fd then
 			if not meta then return end
+			if not fs.is_safe_filename(meta.file) then
+				o.value = translate("upload file error.")
+				return
+			end
 
-			if fp == "config" then
-				if meta and chunk then fd = nixio.open(dir .. meta.file, "w") end
-			elseif fp == "proxy-provider" then
-				if meta and chunk then fd = nixio.open(proxy_pro_dir .. meta.file, "w") end
-			elseif fp == "rule-provider" then
-				if meta and chunk then fd = nixio.open(rule_pro_dir .. meta.file, "w") end
-			elseif fp == "backup-file" then
-				if meta and chunk then fd = nixio.open(backup_dir .. meta.file, "w") end
+			if fp == "backup-file" then
+				if chunk then
+					backup_file = fs.backup_upload_path()
+					fd = backup_file and io.open(backup_file, "wb")
+				end
 			end
 
 			if not fd then
+				if backup_file then fs.unlink(backup_file); backup_file = nil end
 				o.value = translate("upload file error.")
 				return
 			end
 		end
 		if chunk and fd then
-			fd:write(chunk)
+			local written = fd:write(chunk)
+			if backup_file then
+				backup_size = backup_size + #chunk
+				if not written then backup_error = true end
+			end
 		end
 		if eof and fd then
-			fd:close()
+			local closed = fd:close()
+			if backup_file and not closed then backup_error = true end
 			fd = nil
-			if fp == "config" then
-				CHIF = "1"
-				if fs.IsYamlExt(meta.file) then
-					if string.lower(meta.file):sub(-4) ~= ".yml" then
-						default_config_set(meta.file)
-					else
-						local ymlname=string.lower(string.sub(meta.file,0,-5))
-						local c=fs.rename(dir .. meta.file,"/etc/openclash/config/".. ymlname .. ".yaml")
-						default_config_set(ymlname .. ".yaml")
-					end
-				end
-				o.value = translate("File saved to") .. ' "/etc/openclash/config/"'
-			elseif fp == "proxy-provider" then
-				o.value = translate("File saved to") .. ' "/etc/openclash/proxy_provider/"'
-			elseif fp == "rule-provider" then
-				o.value = translate("File saved to") .. ' "/etc/openclash/rule_provider/"'
-			elseif fp == "backup-file" then
-				local archive = backup_dir .. meta.file
-				local quoted = UTIL.shellquote(archive)
-				-- list the archive before touching /etc/openclash: a broken upload used to
-				-- report success because every tar/mv error was discarded, and members with
-				-- absolute or parent-relative paths must not be extracted
-				local listfile = "/tmp/oc_restore.list"
-				local tarok = SYS.call("tar tzf " .. quoted .. " >" .. listfile .. " 2>/dev/null") == 0
-				local has_members = SYS.call("grep -q . " .. listfile) == 0
-				local has_config = SYS.call("grep -Fxq './openclash' " .. listfile) == 0
-				local unsafe = SYS.call("grep -qE '(^|/)\\.\\./|^/' " .. listfile) == 0
-				local restored = false
-				if tarok and has_members and has_config and not unsafe then
-					local extracted = SYS.call("tar -C '/etc/openclash/' -X '/usr/share/openclash/core-backup.exclude' -xzf " .. quoted .. " >/dev/null 2>&1") == 0
-					if extracted then
-						restored = SYS.call("mv -f /etc/openclash/openclash /etc/config/openclash >/dev/null 2>&1") == 0
-					end
-				end
-				if restored then
-					o.value = translate("Backup File Restore Successful!")
-				else
-					o.value = translate("Backup File Restore Failed!")
-				end
-				SYS.call("rm -f " .. listfile)
-				fs.unlink(archive)
+			if fp == "backup-file" then
+				backup_complete = true
 			end
 		end
 	end
 )
 
-if HTTP.formvalue("upload") then
-	if not o.value then
-		o.value = translate("No Specify Upload File")
+-- formvalue triggers multipart parsing even when the editor has no upload button.
+local parsed, submitted = pcall(HTTP.formvalue, "upload")
+if upload then
+	local validate = (upload_type == "editor" or upload_type == "config") and validate_upload
+	local failure = upload:finish(parsed, validate)
+	if failure then
+		upload_error = upload_error or translate("upload file error.")
+	elseif upload_type ~= "editor" then
+		if upload_type == "config" then
+			CHIF = "1"
+			default_config_set(upload_name)
+		end
+		o.value = translate("File saved to") .. ' "' .. upload_dirs[upload_type] .. '"'
 	end
+elseif not parsed then
+	upload_error = translate("upload file error.")
+end
+if backup_file then
+	if fd then fd:close(); fd = nil end
+	if parsed and backup_complete and not backup_error and backup_size > 0
+		and fs.stat(backup_file, "size") == backup_size and fs.restore_backup(backup_file) then
+		o.value = translate("Backup File Restore Successful!")
+	else
+		upload_error = translate("Backup File Restore Failed!")
+	end
+	fs.unlink(backup_file)
+end
+if upload_error then
+	o.value = upload_error
+elseif submitted and not o.value then
+	o.value = translate("No Specify Upload File")
 end
 
+-- listdir sorts the visible names and never returns nil; a failing stat only skips that row
 local e,a={}
-for t,o in ipairs(fs.glob("/etc/openclash/config/*"))do
-a=fs.stat(o)
+local current_config_path = fs.uci_get_config("config", "config_path")
+local row = 0
+for _,name in ipairs(fs.listdir("/etc/openclash/config/")) do
+a=fs.stat("/etc/openclash/config/"..name)
 if a then
-e[t]={}
-e[t].name=fs.basename(o)
-e[t].mtime=os.date("%Y-%m-%d %H:%M:%S",a.mtime)
-if fs.uci_get_config("config", "config_path") and string.sub(fs.uci_get_config("config", "config_path"), 23, -1) == e[t].name then
-	e[t].state="Enabled"
+row = row + 1
+e[row]={}
+e[row].name=name
+e[row].mtime=os.date("%Y-%m-%d %H:%M:%S",a.mtime)
+if current_config_path and string.sub(current_config_path, 23, -1) == name then
+	e[row].state="Enabled"
 else
-	e[t].state="Disabled"
+	e[row].state="Disabled"
 end
-e[t].size=fs.filesize(a.size)
-e[t].remove=0
+e[row].size=fs.filesize(a.size)
+e[row].remove=0
 end
 end
 
@@ -160,88 +227,43 @@ sz=tb:option(DummyValue,"size",translate("Size"))
 st.template="openclash/cfg_check"
 sb.template="openclash/sub_info_show"
 
-btnis=tb:option(Button,"switch",translate("SwiTch"))
-btnis.render=function(o,t,a)
-	if not e[t] then return false end
-	if fs.IsYamlExt(e[t].name) then
-		a.display=""
-	else
-		a.display="none"
-	end
-	o.inputstyle="apply"
-	Button.render(o,t,a)
+local btnapply = tb:option(Button, "apply", translate("Actions"))
+btnapply.template = "openclash/config_actions"
+btnapply.render = function(self, section, scope)
+	if not e[section] then return end
+	scope = scope or {}
+	scope.config_name = e[section].name
+	scope.is_yaml = fs.isfile("/etc/openclash/config/" .. e[section].name)
+	scope.has_running = NXFS.access("/etc/openclash/" .. e[section].name)
+	scope.config_script = not self.script_rendered
+	self.script_rendered = true
+	Button.render(self, section, scope)
 end
-btnis.write=function(a,t)
-	uci:set("openclash", "config", "config_path", "/etc/openclash/config/"..e[t].name)
-	uci:set("openclash", "config", "enable", "1")
-	uci:commit("openclash")
-	SYS.call("/etc/init.d/openclash restart >/dev/null 2>&1 &")
-	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "config"))
-end
-
-btned=tb:option(Button,"edit",translate("Edit"))
-btned.inputstyle="apply"
-btned.write=function(a,t)
-	local file_path = "/etc/openclash/config/" .. fs.basename(e[t].name)
-	HTTP.redirect(DISP.build_url("admin", "services", "openclash", "other-file-edit", "config") .. "?file=" .. HTTP.urlencode(file_path))
-end
-
-btnrn=tb:option(DummyValue,"/etc/openclash/config/",translate("Rename"))
-btnrn.template="openclash/input_rename"
-btnrn.rawhtml = true
-btnrn.render=function(c,t,a)
-	if not e[t] then return end
-	c.value = e[t].name
-	DummyValue.render(c,t,a)
-end
-
-local actions = tb:option(ListValue, "actions", translate("Other"))
-actions.render = function(self, t, a)
-	if not e[t] then return end
-	self.keylist = {}
-	self.vallist = {}
-	-- Servers manage
-	table.insert(self.keylist, "servers_manage")
-	table.insert(self.vallist, translate("Servers Manage"))
-
-	-- Copy
-	if fs.IsYamlExt(e[t].name) then
-		table.insert(self.keylist, "copy")
-		table.insert(self.vallist, translate("Copy Config"))
-	end
-
-	-- Download
-	table.insert(self.keylist, "download")
-	table.insert(self.vallist, translate("Download Config"))
-
-	-- Download Running
-	if NXFS.access("/etc/openclash/"..e[t].name) then
-		table.insert(self.keylist, "download_run")
-		table.insert(self.vallist, translate("Download Running Config"))
-	end
-
-	-- Remove
-	table.insert(self.keylist, "remove")
-	table.insert(self.vallist, translate("Remove"))
-
-	ListValue.render(self, t, a)
-end
-
-local btnapply = tb:option(Button, "apply", translate("Apply"))
 btnapply.inputstyle = "apply"
 btnapply.write = function(self, t)
 	if not e[t] then return end
 	local action = self.map:formvalue("cbid." .. self.map.config .. "." .. t .. ".actions")
 
-	if action == "servers_manage" then
+	if action == "switch" then
+		local saved, message = fs.save_config_selection(uci, "/etc/openclash/config/" .. e[t].name, "1")
+		if not saved then return self:add_error(t, "invalid", message) end
+		SYS.call("/etc/init.d/openclash restart >/dev/null 2>&1 &")
+		HTTP.redirect(DISP.build_url("admin", "services", "openclash", "config"))
+	elseif action == "edit" then
+		local file_path = "/etc/openclash/config/" .. fs.basename(e[t].name)
+		HTTP.redirect(DISP.build_url("admin", "services", "openclash", "other-file-edit", "config") .. "?file=" .. HTTP.urlencode(file_path))
+	elseif action == "servers_manage" then
 		local file_path = "/etc/openclash/config/" .. fs.basename(e[t].name)
 		HTTP.redirect(DISP.build_url("admin", "services", "openclash", "servers") .. "?file=" .. HTTP.urlencode(file_path))
 	elseif action == "copy" then
+		local copy_stem, copy_ext = e[t].name:match("^(.*)(%.[^./]+)$")
+		if not copy_stem then copy_stem, copy_ext = e[t].name, ".yaml" end
 		local num = 1
 		while true do
 			num = num + 1
-			if not fs.isfile("/etc/openclash/config/"..fs.filename(e[t].name).."("..num..")"..".yaml") then
-				fs.copy("/etc/openclash/config/"..e[t].name, "/etc/openclash/config/"..fs.filename(e[t].name).."("..num..")"..".yaml")
+			local copy_name = copy_stem .. "(" .. num .. ")" .. copy_ext
+			if not fs.isfile("/etc/openclash/config/" .. copy_name) then
+				fs.copy("/etc/openclash/config/" .. e[t].name, "/etc/openclash/config/" .. copy_name)
 				break
 			end
 		end
@@ -251,7 +273,7 @@ btnapply.write = function(self, t)
 		sPath = "/etc/openclash/config/"..e[t].name
 		sFile = NXFS.basename(sPath)
 		if fs.isdirectory(sPath) then
-			fd = io.popen('tar -C "%s" -cz .' % {sPath}, "r")
+			fd = io.popen('tar -C %s -cz .' % {UTIL.shellquote(sPath)}, "r")
 			sFile = sFile .. ".tar.gz"
 		else
 			fd = nixio.open(sPath, "r")
@@ -271,7 +293,7 @@ btnapply.write = function(self, t)
 		sPath = "/etc/openclash/"..e[t].name
 		sFile = NXFS.basename(sPath)
 		if fs.isdirectory(sPath) then
-			fd = io.popen('tar -C "%s" -cz .' % {sPath}, "r")
+			fd = io.popen('tar -C %s -cz .' % {UTIL.shellquote(sPath)}, "r")
 			sFile = sFile .. ".tar.gz"
 		else
 			fd = nixio.open(sPath, "r")
@@ -288,12 +310,10 @@ btnapply.write = function(self, t)
 		HTTP.close()
 	elseif action == "remove" then
 		local file_name = fs.basename(e[t].name)
-		fs.config_refs(file_name)
-		fs.unlink("/etc/openclash/history/"..fs.filename(e[t].name)..".db")
-		fs.unlink("/etc/openclash/"..file_name)
-		local a=fs.unlink("/etc/openclash/config/"..file_name)
-		default_config_set(fs.basename(e[t].name))
-		if a then table.remove(e,t) end
+		if not fs.with_config_lock(function() return remove_config(file_name) end) then
+			return self:add_error(t, "invalid", translate("Failed to save"))
+		end
+		table.remove(e,t)
 		HTTP.redirect(DISP.build_url("admin", "services", "openclash","config"))
 	end
 end
@@ -334,9 +354,7 @@ s = m:section(Table, tab)
 s.anonymous = true
 s.addremove = false
 
-local conf = fs.uci_get_config("config", "config_path")
 local dconf = "/usr/share/openclash/res/default.yaml"
-if not conf then conf = "/etc/openclash/config/config.yaml" end
 local conf_name = fs.basename(conf)
 if not conf_name then conf_name = "config.yaml"  end
 local sconf = "/etc/openclash/"..conf_name
@@ -351,13 +369,23 @@ sev.cfgvalue = function(self, section)
 	return fs.readfile(conf) or fs.readfile(dconf) or ""
 end
 sev.write = function(self, section, value)
-if (CHIF == "0") then
-	value = value:gsub("\r\n?", "\n")
-	local old_value = fs.readfile(conf)
-	if value ~= old_value then
-		fs.writefile(conf, value)
+	if CHIF == "1" or not value then return end
+	if value == "oc-editor-streamed" then
+		if upload_type ~= "editor" then upload_error = translate("Failed to save") end
+	elseif not upload_error and not upload then
+		value = value:gsub("\r\n?", "\n")
+		if value == fs.readfile(conf) then return end
+		upload_type = "editor"
+		local staged = fs.stage_upload(conf)
+		if staged then
+			staged:write(value, true)
+			local failure = staged:finish(true, validate_upload)
+			if failure then upload_error = upload_error or translate("Failed to save") end
+		else
+			upload_error = translate("Failed to save")
+		end
 	end
-end
+	if upload_error then return self:add_error(section, "invalid", upload_error) end
 end
 
 def = s:option(TextValue, "default")
@@ -384,7 +412,8 @@ a = m:section(Table, t)
 o = a:option(Button, "Commit", " ")
 o.inputtitle = translate("Commit Settings")
 o.inputstyle = "apply"
-o.write = function()
+o.write = function(self, section)
+	if upload_error then return self:add_error(section, "invalid", upload_error) end
 	uci:commit("openclash")
 end
 
@@ -396,14 +425,30 @@ o.value = "/etc/openclash/config/"
 o = a:option(Button, "Apply", " ")
 o.inputtitle = translate("Apply Settings")
 o.inputstyle = "apply"
-o.write = function()
-	uci:set("openclash", "config", "enable", 1)
-	uci:commit("openclash")
+o.write = function(self, section)
+	if upload_error then return self:add_error(section, "invalid", upload_error) end
+	-- Validate the editor's effective path without persisting an overwrite as the selection.
+	local selection
+	if current_config_path and current_config_path ~= "" then
+		local valid, message = fs.validate_config_file(conf)
+		if not valid then return self:add_error(section, "invalid", message) end
+	elseif fs.isfile(conf) then
+		-- Without a selection the service would start the first file in the directory.
+		selection = conf
+	end
+	local saved, message = fs.save_config_selection(uci, selection, "1")
+	if not saved then return self:add_error(section, "invalid", message) end
 	SYS.call("/etc/init.d/openclash restart >/dev/null 2>&1 &")
 	HTTP.redirect(DISP.build_url("admin", "services", "openclash"))
 end
 
 m:append(Template("openclash/config_merge_editor"))
 m:append(Template("openclash/config_upload"))
+
+local render_children = ful.render_children
+ful.render_children = function(self, ...)
+	fs.render_page_head()
+	render_children(self, ...)
+end
 
 return ful , form , p , m

@@ -5,19 +5,6 @@
 
 LOCK_FILE="/tmp/lock/openclash_efan_update.lock"
 restart=0
-job_started=0
-
-set_lock() {
-   mkdir -p /tmp/lock
-   exec 873>"$LOCK_FILE" 2>/dev/null
-   flock -n 873 2>/dev/null
-}
-
-cleanup() {
-   [ "$job_started" -eq 1 ] && dec_job_counter_and_restart "$restart"
-   flock -u 873 2>/dev/null
-   rm -f "$LOCK_FILE" 2>/dev/null
-}
 
 config_checksum() {
    [ -f "$1" ] && md5sum "$1" 2>/dev/null | awk '{print $1}'
@@ -32,11 +19,10 @@ record_update_state() {
    uci -q commit openclash
 }
 
-set_lock || exit 0
-trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
-
 [ "$(uci_get_config "efan_auto_update" || echo 0)" -eq 1 ] || exit 0
+
+job_start
+job_lock "$LOCK_FILE" -n || exit 0
 
 CONFIG_PATH=$(uci_get_config "config_path")
 ACTIVE_EFAN=0
@@ -44,9 +30,6 @@ case "$CONFIG_PATH" in
    /etc/openclash/config/efan-*.yaml) ACTIVE_EFAN=1 ;;
 esac
 [ "$ACTIVE_EFAN" -eq 1 ] && BEFORE_CHECKSUM=$(config_checksum "$CONFIG_PATH")
-
-inc_job_counter
-job_started=1
 
 RESULT=$(ruby /usr/share/openclash/openclash_efan.rb refresh-all 2>/dev/null)
 RUBY_STATUS=$?
@@ -82,3 +65,5 @@ if [ "$ACTIVE_EFAN" -eq 1 ]; then
    AFTER_CHECKSUM=$(config_checksum "$CONFIG_PATH")
    [ -n "$AFTER_CHECKSUM" ] && [ "$BEFORE_CHECKSUM" != "$AFTER_CHECKSUM" ] && restart=1
 fi
+
+job_done "$restart"

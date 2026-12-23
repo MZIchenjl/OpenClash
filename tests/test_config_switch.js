@@ -9,21 +9,17 @@ const configModel = fs.readFileSync(path.join(
   "../luci-app-openclash/luasrc/model/cbi/openclash/config.lua"
 ), "utf8");
 
-const switchHandler = configModel.match(
-  /btnis\.write=function\(a,t\)([\s\S]*?)\nend/
-);
+const switchHandler = configModel.match(/if action == "switch" then([\s\S]*?)elseif action ==/);
 
 assert(switchHandler, "配置管理页面缺少切换处理函数");
 
 const body = switchHandler[1];
-const setPathAt = body.indexOf('uci:set("openclash", "config", "config_path"');
-const enableAt = body.indexOf('uci:set("openclash", "config", "enable", "1")');
-const commitAt = body.indexOf('uci:commit("openclash")');
+const saveAt = body.indexOf('fs.save_config_selection(uci, "/etc/openclash/config/" .. e[t].name, "1")');
+const errorAt = body.indexOf('if not saved then return self:add_error');
 const restartAt = body.indexOf('SYS.call("/etc/init.d/openclash restart');
 
-assert(setPathAt >= 0, "切换配置时未写入 config_path");
-assert(enableAt > setPathAt, "切换配置时未启用 OpenClash");
-assert(commitAt > enableAt, "切换配置时未提交启用状态");
-assert(restartAt > commitAt, "切换配置后未重启 OpenClash");
+assert(saveAt >= 0, "切换配置时应同时保存配置路径和启用状态");
+assert(errorAt > saveAt, "校验或保存失败时应提前返回");
+assert(restartAt > errorAt, "成功切换配置后应重启 OpenClash");
 
 console.log("config_switch_tests: ok");

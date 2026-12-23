@@ -41,9 +41,8 @@ assert(settings.includes('ListValue, "efan_update_week_time"'), "Efan weekly sch
 assert(settings.includes('ListValue, "efan_update_day_time"'), "Efan daily hour is missing");
 assert(settings.includes('DummyValue, "_efan_last_update"'), "Efan last-update display is missing");
 assert(!settings.includes('"efan_update_interval"'), "legacy minute interval is still visible");
-assert(initScript.includes('openclash_efan_update.sh #openclash-cron-task'), "OpenClash cron does not schedule Efan updates");
-assert(initScript.includes('efan_update_week_time'), "Efan cron has no weekday field");
-assert(initScript.includes('efan_update_day_time'), "Efan cron has no hour field");
+assert(initScript.includes('add_config_cron "efan_auto_update" "efan_update_day_time" "efan_update_week_time" "/usr/share/openclash/openclash_efan_update.sh" 3 1'), "Efan cron must default to Monday at 03:00");
+assert(updater.includes('job_start') && updater.includes('job_lock "$LOCK_FILE" -n') && updater.includes('job_done "$restart"'), "Efan must participate in coordinated restarts");
 assert(!watchdog.includes('EFAN_UPDATE_INT'), "watchdog still contains the legacy minute scheduler");
 assert(updater.includes('refresh-all'), "Efan updater does not refresh remembered accounts");
 assert(updater.includes('efan_last_update_time'), "Efan updater does not save its last successful update");
