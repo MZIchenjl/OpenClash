@@ -17,9 +17,6 @@ openclash_upgrade_log "phase=uci-default event=start target=$OPENCLASH_UPGRADE_T
 
 OPENCLASH_UPGRADE_RESTORED=0
 OPENCLASH_UPGRADE_WAS_RUNNING=0
-[ "$(cat /etc/openclash-upgrade-backup/was-running 2>/dev/null)" = "1" ] && OPENCLASH_UPGRADE_WAS_RUNNING=1
-[ "$(cat /etc/openclash-upgrade-backup.previous/was-running 2>/dev/null)" = "1" ] && OPENCLASH_UPGRADE_WAS_RUNNING=1
-pidof clash >/dev/null 2>&1 && OPENCLASH_UPGRADE_WAS_RUNNING=1
 
 [ -e "/etc/config/ucitrack" ] && {
 uci -q delete ucitrack.@openclash[-1]
@@ -201,12 +198,10 @@ cp -f "/etc/openclash/china_ip6_route.ipset" "/usr/share/openclash/backup/china_
 cp -f "/etc/openclash/overwrite/default" "/usr/share/openclash/backup/overwrite/default" >/dev/null 2>&1
 cp -f "/etc/openclash/rule_provider/oc-cn-domain.mrs" "/usr/share/openclash/backup/oc-cn-domain.mrs" >/dev/null 2>&1
 
-# Restore configuration and user data, but never restore a core. The persistent
-# backup is used for upgrades from this package; /tmp is supported for the first
-# upgrade from the upstream package.
-if [ -f "/etc/openclash-upgrade-backup/backup-complete" ] || [ -f "/etc/openclash-upgrade-backup.previous/backup-complete" ] || [ -f "/tmp/openclash.bak" ]; then
+# The package preinst creates a verified backup even on the first upgrade.
+if [ -f "/etc/openclash-upgrade-backup/backup-complete" ] || [ -f "/etc/openclash-upgrade-backup.previous/backup-complete" ]; then
 	OPENCLASH_UPGRADE_STAGE=configuration-restore
-	if ! /usr/share/openclash/openclash_package_upgrade.sh restore; then
+	if ! OPENCLASH_UPGRADE_WAS_RUNNING=$(/usr/share/openclash/openclash_package_upgrade.sh restore); then
 		openclash_upgrade_error "phase=uci-default result=failed stage=configuration-restore exit=1 backup=retained"
 		exit 1
 	fi
@@ -358,7 +353,7 @@ if [ "$OPENCLASH_UPGRADE_RESTORED" = "1" ]; then
 		openclash_upgrade_log "phase=uci-default result=ok stage=service-state action=remain-stopped"
 	fi
 	OPENCLASH_UPGRADE_STAGE=backup-cleanup
-	/usr/share/openclash/openclash_package_upgrade.sh cleanup
+	/usr/share/openclash/openclash_package_upgrade.sh cleanup || exit 1
 fi
 
 rm -rf /tmp/luci-indexcache /tmp/luci-indexcache.* /var/luci-indexcache /var/luci-indexcache.* >/dev/null 2>&1

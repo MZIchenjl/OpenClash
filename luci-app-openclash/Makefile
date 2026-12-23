@@ -81,6 +81,7 @@ endef
 
 define Package/$(PKG_NAME)/preinst
 #!/bin/sh
+	umask 077
 	UPGRADE_LOG="/etc/openclash-upgrade.log"
 	preinst_log() {
 		PREINST_MESSAGE="$$*"

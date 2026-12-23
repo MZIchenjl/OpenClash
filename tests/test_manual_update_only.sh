@@ -65,7 +65,7 @@ grep -q '\[Efan\].*summary' "$CONTROLLER"
 grep -q '>> /tmp/openclash.log' "$CONTROLLER"
 ! grep -q 'openclash-upgrade.log.*\[Efan\]' "$CONTROLLER"
 grep -q 'BUNDLED_CORE="/usr/libexec/openclash/clash_meta"' "$UCI_DEFAULTS"
-if grep -q 'cp -f "/etc/config/openclash" "/tmp/openclash.bak"' "$MAKEFILE"; then
+if grep -Fq 'openclash.bak' "$MAKEFILE" "$UCI_DEFAULTS" "$ROOT_DIR/luci-app-openclash/root/usr/share/openclash/openclash_package_upgrade.sh"; then
   echo "package upgrade still relies on a volatile /tmp configuration backup" >&2
   exit 1
 fi

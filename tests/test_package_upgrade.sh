@@ -10,10 +10,9 @@ trap 'rm -rf "$TEST_ROOT"' EXIT HUP INT TERM
 CONFIG_FILE="$TEST_ROOT/etc/config/openclash"
 DATA_DIR="$TEST_ROOT/etc/openclash"
 BACKUP_DIR="$TEST_ROOT/etc/openclash-upgrade-backup"
-LEGACY_DIR="$TEST_ROOT/tmp"
 UPGRADE_LOG="$TEST_ROOT/etc/openclash-upgrade.log"
 
-mkdir -p "$(dirname "$CONFIG_FILE")" "$DATA_DIR/core" "$DATA_DIR/config" "$DATA_DIR/custom" "$DATA_DIR/history" "$LEGACY_DIR"
+mkdir -p "$(dirname "$CONFIG_FILE")" "$DATA_DIR/core" "$DATA_DIR/config" "$DATA_DIR/custom" "$DATA_DIR/history"
 printf '%s\n' 'config openclash preserved' > "$CONFIG_FILE"
 printf '%s\n' 'historical yaml' > "$DATA_DIR/config/history.yaml"
 printf '%s\n' 'custom rule' > "$DATA_DIR/custom/rule.list"
@@ -24,7 +23,6 @@ run_helper() {
 	OPENCLASH_UPGRADE_BACKUP_DIR="$BACKUP_DIR" \
 	OPENCLASH_UPGRADE_CONFIG_FILE="$CONFIG_FILE" \
 	OPENCLASH_UPGRADE_DATA_DIR="$DATA_DIR" \
-	OPENCLASH_UPGRADE_LEGACY_DIR="$LEGACY_DIR" \
 	OPENCLASH_UPGRADE_CORE_EXCLUDE_FILE="$CORE_EXCLUDE_FILE" \
 	OPENCLASH_UPGRADE_LOG_FILE="$UPGRADE_LOG" \
 	OPENCLASH_UPGRADE_TEST_RUNNING=1 \
@@ -44,7 +42,7 @@ fi
 printf '%s\n' 'new package default config' > "$CONFIG_FILE"
 printf '%s\n' 'new package core' > "$DATA_DIR/core/clash_meta"
 printf '%s\n' 'replaced yaml' > "$DATA_DIR/config/history.yaml"
-run_helper restore
+[ "$(run_helper restore)" = 1 ]
 
 grep -qx 'config openclash preserved' "$CONFIG_FILE"
 grep -qx 'historical yaml' "$DATA_DIR/config/history.yaml"
@@ -56,10 +54,16 @@ grep -qx 'new package core' "$DATA_DIR/core/clash_meta"
 # Simulate a power loss after the prior generation was renamed but before the
 # newly staged generation became current.
 mv "$BACKUP_DIR" "$BACKUP_DIR.previous"
+echo 0 > "$BACKUP_DIR.previous/was-running"
 printf '%s\n' 'interrupted package config' > "$CONFIG_FILE"
-run_helper restore
+[ "$(run_helper restore)" = 0 ]
 grep -qx 'config openclash preserved' "$CONFIG_FILE"
-mv "$BACKUP_DIR.previous" "$BACKUP_DIR"
+
+# After the new generation is activated, a stale running marker in the old
+# generation must not restart a service the operator had stopped.
+cp -R "$BACKUP_DIR.previous" "$BACKUP_DIR"
+echo 1 > "$BACKUP_DIR.previous/was-running"
+[ "$(run_helper restore)" = 0 ]
 
 run_helper backup
 printf '%s\n' 'corruption' >> "$BACKUP_DIR/openclash-data.tar.gz"

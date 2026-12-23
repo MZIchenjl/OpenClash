@@ -5,7 +5,6 @@ STAGING_DIR="${BACKUP_DIR}.new"
 PREVIOUS_DIR="${BACKUP_DIR}.previous"
 CONFIG_FILE="${OPENCLASH_UPGRADE_CONFIG_FILE:-/etc/config/openclash}"
 DATA_DIR="${OPENCLASH_UPGRADE_DATA_DIR:-/etc/openclash}"
-LEGACY_DIR="${OPENCLASH_UPGRADE_LEGACY_DIR:-/tmp}"
 CORE_EXCLUDE_FILE="${OPENCLASH_UPGRADE_CORE_EXCLUDE_FILE:-/usr/share/openclash/core-backup.exclude}"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 . "$SCRIPT_DIR/openclash_upgrade_log.sh"
@@ -15,6 +14,7 @@ log_upgrade() {
 }
 
 backup_upgrade_data() {
+	umask 077
 	[ -f "$CONFIG_FILE" ] || {
 		openclash_upgrade_error "phase=backup result=failed stage=config-check exit=1 reason=configuration-missing"
 		return 1
@@ -41,11 +41,11 @@ backup_upgrade_data() {
 		sha256sum openclash.uci openclash-data.tar.gz > checksums
 	) || { openclash_upgrade_error "phase=backup result=failed stage=checksum-create exit=1"; return 1; }
 
+	was_running=0
 	if [ "${OPENCLASH_UPGRADE_TEST_RUNNING:-0}" = "1" ] || pidof clash >/dev/null 2>&1; then
-		echo 1 > "$STAGING_DIR/was-running"
-	else
-		echo 0 > "$STAGING_DIR/was-running"
+		was_running=1
 	fi
+	echo "$was_running" > "$STAGING_DIR/was-running" || { openclash_upgrade_error "phase=backup result=failed stage=running-marker exit=1"; return 1; }
 	touch "$STAGING_DIR/backup-complete" || { openclash_upgrade_error "phase=backup result=failed stage=completion-marker exit=1"; return 1; }
 
 	rm -rf "$PREVIOUS_DIR" || { openclash_upgrade_error "phase=backup result=failed stage=previous-cleanup exit=1"; return 1; }
@@ -58,7 +58,7 @@ backup_upgrade_data() {
 		return 1
 	fi
 	rm -rf "$PREVIOUS_DIR" || { openclash_upgrade_error "phase=backup result=failed stage=previous-finalize exit=1"; return 1; }
-	log_upgrade "phase=backup result=ok running=$(cat "$BACKUP_DIR/was-running" 2>/dev/null || echo unknown)"
+	log_upgrade "phase=backup result=ok running=$was_running"
 }
 
 restore_persistent_from() {
@@ -82,9 +82,15 @@ restore_persistent_from() {
 	tar -C "$DATA_DIR" -xzf "$restore_dir/openclash-data.tar.gz" || { openclash_upgrade_error "phase=restore result=failed stage=data-extract exit=1"; return 1; }
 	cmp -s "$restore_dir/openclash.uci" "$CONFIG_FILE" || { openclash_upgrade_error "phase=restore result=failed stage=config-verify exit=1"; return 1; }
 	log_upgrade "phase=restore result=ok source=$(basename "$restore_dir")"
+	# Return the running state of the generation that passed verification.
+	if [ "$(cat "$restore_dir/was-running" 2>/dev/null)" = 1 ]; then
+		echo 1
+	else
+		echo 0
+	fi
 }
 
-restore_persistent_data() {
+restore_upgrade_data() {
 	restore_persistent_from "$BACKUP_DIR"
 	backup_status=$?
 	[ "$backup_status" -eq 0 ] && return 0
@@ -99,26 +105,8 @@ restore_persistent_data() {
 	return 1
 }
 
-restore_legacy_data() {
-	[ -f "$LEGACY_DIR/openclash.bak" ] || return 2
-	cp -p "$LEGACY_DIR/openclash.bak" "$CONFIG_FILE" || return 1
-	if [ -d "$LEGACY_DIR/openclash" ]; then
-		rm -rf "$LEGACY_DIR/openclash/core"
-		mkdir -p "$DATA_DIR" || return 1
-		cp -a "$LEGACY_DIR/openclash/." "$DATA_DIR/" || return 1
-	fi
-}
-
-restore_upgrade_data() {
-	restore_persistent_data
-	persistent_status=$?
-	[ "$persistent_status" -eq 0 ] && return 0
-	[ "$persistent_status" -eq 2 ] || return "$persistent_status"
-	restore_legacy_data
-}
-
 cleanup_upgrade_data() {
-	rm -rf "$BACKUP_DIR" "$STAGING_DIR" "$PREVIOUS_DIR" "$LEGACY_DIR/openclash" "$LEGACY_DIR/openclash.bak" || {
+	rm -rf "$BACKUP_DIR" "$STAGING_DIR" "$PREVIOUS_DIR" || {
 		openclash_upgrade_error "phase=cleanup result=failed exit=1"
 		return 1
 	}
