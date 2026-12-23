@@ -7,10 +7,9 @@ sysupgrade 镜像，容器原生运行在 ARM64 Docker 上。
 与实机一致的部分：
 
 - OpenWrt 25.12.5，目标 `rockchip/armv8`，APK 用户空间为 ARM64；
-- OpenClash 0.47.165；
+- 在 0.47.156 基础 APK 上覆盖当前工作树的 OpenClash 代码，运行版本见 `build-info`；
 - Ruby 3.4 和 Efan 所需标准库；
-- 当前 `~/Projects/OpenClash` 工作树的 LuCI、Ruby、Shell 代码；
-- 当前 `~/Projects/mihomo` 构建的 ARM64 x365 内核；
+- 由当前分支固定的 Mihomo 提交构建的 ARM64 x365 内核；
 - 完整 `procd/ubus/rpcd/uhttpd/crond` 启动链。
 
 容器使用 Docker Desktop 的 ARM64 LinuxKit 内核，不等同于 NanoPi R5S 的
@@ -21,8 +20,14 @@ sysupgrade 镜像，容器原生运行在 ARM64 Docker 上。
 
 ```sh
 cd ~/Projects/OpenClash/docker/openwrt-arm64
-./build.sh
-docker compose up -d
+git -C ../.. submodule update --init mihomo
+. ../../luci-app-openclash/root/usr/share/openclash/build-info
+mkdir -p .cache
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go -C ../../mihomo build \
+  -mod=readonly -tags with_gvisor -trimpath \
+  -ldflags "-X github.com/metacubex/mihomo/constant.Version=$MIHOMO_BUILD_ID -w -s -buildid=" \
+  -o "$PWD/.cache/mihomo-linux-arm64" .
+MIHOMO_BIN="$PWD/.cache/mihomo-linux-arm64" ./build.sh
 ./smoke-test.sh
 ```
 
@@ -52,7 +57,7 @@ docker run --rm --platform linux/amd64 \
 ./docker/openwrt-arm64/package-bundled-apk.sh
 ```
 
-产物位于 `dist/openclash-arm64-x365-v5/`，包含固定提交的 x365 Mihomo。
+产物位于 `dist/openclash-arm64-x365-${X365_REVISION}/`，包含固定提交的 x365 Mihomo。
 这套 APK 仅适用于使用 `apk` 包管理器且架构为 `aarch64_generic` 的
 OpenWrt 25.12.5 R5S 固件。
 

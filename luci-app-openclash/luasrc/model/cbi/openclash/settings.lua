@@ -1590,11 +1590,14 @@ oixcloud_panel.template = "openclash/oix_login"
 oixcloud_panel.rawhtml = true
 
 ---- Efan
+local efan_panel = s:taboption("efan", DummyValue, "", nil)
+efan_panel.template = "openclash/efan_login"
+efan_panel.rawhtml = true
+
 o = s:taboption("efan", Flag, "efan_auto_update", translate("Auto Update Efan Subscriptions"))
-o.description = translate("Automatically refresh every remembered Efan account and all of its services. An invalid token removes the account cache but preserves generated YAML configurations.")
 o.default = 0
 
-o = s:taboption("efan", ListValue, "efan_update_week_time", translate("Update Time (Every Week)"))
+o = s:taboption("efan", ListValue, "efan_update_week_time", translate("Repeat"))
 o:value("*", translate("Every Day"))
 o:value("1", translate("Every Monday"))
 o:value("2", translate("Every Tuesday"))
@@ -1606,9 +1609,9 @@ o:value("0", translate("Every Sunday"))
 o.default = "1"
 o:depends("efan_auto_update", "1")
 
-o = s:taboption("efan", ListValue, "efan_update_day_time", translate("Update time (every day)"))
-for t = 0,23 do
-o:value(t, t..":00")
+o = s:taboption("efan", ListValue, "efan_update_day_time", translate("Run at"))
+for hour = 0, 23 do
+	o:value(tostring(hour), string.format("%02d:00", hour))
 end
 o.default = "3"
 o:depends("efan_auto_update", "1")
@@ -1623,20 +1626,16 @@ local efan_status_labels = {
 	no_account = translate("No remembered account"),
 	never = translate("Never")
 }
-local efan_last_update_text = translate("Last successful update:").." "..(efan_last_success and os.date("%Y-%m-%d %H:%M:%S", efan_last_success) or translate("Never"))
-if efan_last_attempt then
-	efan_last_update_text = efan_last_update_text.."<br/>"..translate("Last run:").." "..os.date("%Y-%m-%d %H:%M:%S", efan_last_attempt).."（"..(efan_status_labels[efan_last_status] or translate("Unknown")).."）"
-end
-
 o = s:taboption("efan", DummyValue, "_efan_last_update", translate("Last Automatic Update"))
-o.rawhtml = true
 function o.cfgvalue()
-	return efan_last_update_text
+	if not efan_last_attempt then return translate("Never") end
+	local status = efan_status_labels[efan_last_status] or translate("Unknown")
+	local text = os.date("%Y-%m-%d %H:%M", efan_last_attempt).." · "..status
+	if efan_last_success and efan_last_status ~= "success" then
+		text = text.." · "..translate("Last successful update:").." "..os.date("%Y-%m-%d %H:%M", efan_last_success)
+	end
+	return text
 end
-
-efan_panel = s:taboption("efan", DummyValue, "", nil)
-efan_panel.template = "openclash/efan_login"
-efan_panel.rawhtml = true
 
 local t = {
 	{Commit, Apply}

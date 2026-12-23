@@ -1,377 +1,65 @@
-<style type="text/css">
-	#efan-panel .efan-state { font-weight: 600; margin-right: .75rem; }
-	#efan-panel .efan-summary { opacity: .8; }
-	#efan-panel .efan-status-ready { color: #2d8a4f; }
-	#efan-panel .efan-status-busy { color: #3a8fb7; }
-	#efan-panel .efan-status-warning { color: #c78300; }
-	#efan-panel .efan-status-error { color: #d34a4a; }
-	#efan-panel .efan-actions .btn { margin: .2rem .35rem .2rem 0; }
-	#efan-panel .efan-table-wrap { margin-top: 1rem; overflow-x: auto; width: 100%; }
-	#efan-panel #efan-services { border: 1px solid rgba(127, 127, 127, .35); border-collapse: collapse; min-width: 58rem; width: 100%; }
-	#efan-panel #efan-services th,
-	#efan-panel #efan-services td { border: 1px solid rgba(127, 127, 127, .35); padding: .65rem .75rem; text-align: left; vertical-align: top; }
-	#efan-panel #efan-services th { background: rgba(127, 127, 127, .12); font-weight: 600; white-space: nowrap; }
-	#efan-panel #efan-services tbody tr:nth-child(even) { background: rgba(127, 127, 127, .05); }
-	#efan-panel #efan-services td:nth-child(1),
-	#efan-panel #efan-services td:nth-child(3),
-	#efan-panel #efan-services td:nth-child(4),
-	#efan-panel #efan-services td:nth-child(5) { white-space: nowrap; }
-	#efan-panel #efan-services td:last-child { overflow-wrap: anywhere; word-break: break-word; }
-</style>
-
-<div class="cbi-section" id="efan-panel">
-	<h3><%:Efan Account%></h3>
-	<p class="cbi-section-descr"><%:Login fetches every service in the account, creates one independent Mihomo YAML configuration per service, and creates an all-services configuration with normal selectable proxy groups. The account and service tokens are remembered on this router; passwords are never cached.%></p>
-
-	<div class="cbi-value">
-		<label class="cbi-value-title"><%:Account State%></label>
-		<div class="cbi-value-field">
-			<span id="efan-account-state" class="efan-state efan-status-busy"><%:Checking router cache...%></span>
-			<span id="efan-account-summary" class="efan-summary"></span>
+<link rel="stylesheet" href="/luci-static/resources/openclash/css/oc-efan.css?v=@OPENCLASH_VERSION@">
+<section class="oc" id="efan-panel" aria-labelledby="efan-title" aria-busy="true">
+	<div class="efan-header">
+		<div class="efan-identity">
+			<svg class="efan-avatar" width="22" height="22" aria-hidden="true"><use href="#oc-icon-user"/></svg>
+			<div>
+				<div class="efan-title-line">
+					<h3 id="efan-title"><%:Efan Account%></h3>
+					<span id="efan-account-state" role="status"><%:Checking router cache...%></span>
+				</div>
+				<span id="efan-account-email" hidden></span>
+			</div>
 		</div>
-	</div>
-	<div class="cbi-value">
-		<label class="cbi-value-title" for="efan-email"><%:Account Email Address%></label>
-		<div class="cbi-value-field">
-			<input id="efan-email" type="email" autocomplete="email" class="cbi-input-text" size="36">
-		</div>
-	</div>
-	<div class="cbi-value" id="efan-password-row">
-		<label class="cbi-value-title" for="efan-password"><%:Account Password%></label>
-		<div class="cbi-value-field">
-			<input id="efan-password" type="password" autocomplete="current-password" class="cbi-input-text" size="36">
-		</div>
-	</div>
-	<div class="cbi-value">
-		<div class="cbi-value-field efan-actions">
-			<button type="button" class="btn cbi-button cbi-button-apply" id="efan-login-button" onclick="EfanAccount.login()"><%:Login%></button>
-			<button type="button" class="btn cbi-button cbi-button-reload" id="efan-refresh-button" style="display:none" disabled onclick="EfanAccount.refresh()"><%:Refresh all services%></button>
-			<button type="button" class="btn cbi-button cbi-button-remove" id="efan-logout-button" style="display:none" disabled onclick="EfanAccount.logout()"><%:Logout Account%></button>
+		<div class="efan-actions" id="efan-actions" hidden>
+			<button type="button" id="efan-refresh-button" class="efan-primary">
+				<svg width="16" height="16" aria-hidden="true"><use href="#oc-icon-refresh"/></svg>
+				<span><%:Refresh all services%></span>
+			</button>
+			<button type="button" id="efan-logout-button"><span><%:Logout Account%></span></button>
 		</div>
 	</div>
 
-	<div id="efan-message" class="alert-message notice" style="display:none"></div>
-	<div class="efan-table-wrap" id="efan-services-wrap" style="display:none">
-		<table class="table" id="efan-services">
+	<div id="efan-login" hidden>
+		<div class="efan-fields">
+			<label for="efan-email"><%:Account email%>
+				<input id="efan-email" type="email" autocomplete="username" inputmode="email" maxlength="254" autocapitalize="none" spellcheck="false" placeholder="name@example.com">
+			</label>
+			<div>
+				<label for="efan-password"><%:Account Password%></label>
+				<div class="efan-secret">
+					<input id="efan-password" type="password" autocomplete="current-password" maxlength="4096">
+					<button type="button" id="efan-show-password" aria-label="<%:Show Password%>" aria-controls="efan-password">
+						<svg width="17" height="17" aria-hidden="true"><use href="#oc-icon-eye"/></svg>
+					</button>
+				</div>
+			</div>
+			<button type="button" id="efan-login-button" class="efan-primary"><span><%:Login%></span></button>
+		</div>
+		<p class="efan-hint"><%:Signing in fetches all services. The router uses service tokens for future updates.%></p>
+	</div>
+
+	<div class="efan-feedback" role="status" aria-live="polite">
+		<span id="efan-message"></span>
+		<button type="button" id="efan-retry" hidden><%:Retry%></button>
+	</div>
+
+	<div id="efan-services-wrap" hidden>
+		<div class="efan-overview">
+			<span id="efan-account-summary"></span>
+			<a href="<%=luci.dispatcher.build_url('admin', 'services', 'openclash', 'config')%>"><%:Config Manage%><svg width="14" height="14" aria-hidden="true"><use href="#oc-icon-chevron-oix"/></svg></a>
+		</div>
+		<table id="efan-services">
 			<thead>
 				<tr>
-					<th><%:Service ID%></th>
-					<th><%:Service Name%></th>
-					<th><%:Account Status%></th>
-					<th><%:Fetch Status%></th>
-					<th><%:Nodes%></th>
-					<th><%:Configuration File%></th>
+					<th scope="col"><%:Service Name%></th>
+					<th scope="col"><%:Nodes%></th>
+					<th scope="col"><%:Fetch Status%></th>
+					<th scope="col"><%:Configuration File%></th>
 				</tr>
 			</thead>
 			<tbody></tbody>
 		</table>
 	</div>
-</div>
-
-<script type="text/javascript">//<![CDATA[
-var EFAN_URLS = {
-	login: '<%=luci.dispatcher.build_url("admin", "services", "openclash", "efan_login")%>',
-	refresh: '<%=luci.dispatcher.build_url("admin", "services", "openclash", "efan_refresh")%>',
-	status: '<%=luci.dispatcher.build_url("admin", "services", "openclash", "efan_status")%>',
-	logout: '<%=luci.dispatcher.build_url("admin", "services", "openclash", "efan_logout")%>'
-};
-
-var EfanAccount = {
-	storageKey: 'openclash.efan.email',
-	state: 'checking',
-
-	init: function() {
-		var email = '';
-		try { email = window.localStorage ? (localStorage.getItem(this.storageKey) || '') : ''; }
-		catch (e) { email = ''; }
-		if (email) document.getElementById('efan-email').value = email;
-		this.setState('checking');
-		this.status(true);
-	},
-
-	email: function() {
-		return document.getElementById('efan-email').value.trim();
-	},
-
-	remember: function(email) {
-		try { if (window.localStorage) localStorage.setItem(this.storageKey, email); }
-		catch (e) {}
-	},
-
-	forget: function() {
-		try { if (window.localStorage) localStorage.removeItem(this.storageKey); }
-		catch (e) {}
-	},
-
-	setState: function(state, result) {
-		this.state = state;
-		var loggedIn = state === 'logged_in' || state === 'refreshing' || state === 'logging_out';
-		var busy = state === 'checking' || state === 'logging_in' || state === 'refreshing' || state === 'logging_out';
-		var labels = {
-			checking: '<%:Checking router cache...%>',
-			logged_out: '<%:Not logged in%>',
-			logging_in: '<%:Logging in...%>',
-			logged_in: '<%:Logged in%>',
-			refreshing: '<%:Refreshing services...%>',
-			logging_out: '<%:Logging out...%>',
-			expired: '<%:Login expired%>',
-			error: '<%:Status unavailable%>'
-		};
-		var classes = {
-			checking: 'efan-status-busy', logging_in: 'efan-status-busy', refreshing: 'efan-status-busy', logging_out: 'efan-status-busy',
-			logged_in: 'efan-status-ready', logged_out: '', expired: 'efan-status-warning', error: 'efan-status-error'
-		};
-		var stateElement = document.getElementById('efan-account-state');
-		stateElement.textContent = labels[state] || state;
-		stateElement.className = 'efan-state ' + (classes[state] || '');
-
-		var loginButton = document.getElementById('efan-login-button');
-		var refreshButton = document.getElementById('efan-refresh-button');
-		var logoutButton = document.getElementById('efan-logout-button');
-		var emailInput = document.getElementById('efan-email');
-		var passwordRow = document.getElementById('efan-password-row');
-		loginButton.style.display = loggedIn ? 'none' : '';
-		refreshButton.style.display = loggedIn ? '' : 'none';
-		logoutButton.style.display = loggedIn ? '' : 'none';
-		loginButton.disabled = busy;
-		refreshButton.disabled = busy || !loggedIn;
-		logoutButton.disabled = busy || !loggedIn;
-		emailInput.readOnly = loggedIn || busy;
-		passwordRow.style.display = loggedIn ? 'none' : '';
-		document.getElementById('efan-password').disabled = busy || loggedIn;
-		this.updateSummary(result);
-	},
-
-	updateSummary: function(result) {
-		var summary = document.getElementById('efan-account-summary');
-		if (!result || result.service_count == null) {
-			summary.textContent = '';
-			return;
-		}
-		var parts = [String(result.service_count) + ' <%:services%>'];
-		if (result.ready_count != null) parts.push(String(result.ready_count) + ' <%:ready%>');
-		if (result.failed_count) parts.push(String(result.failed_count) + ' <%:failed%>');
-		if (result.all_config_exists) parts.push('<%:all-services configuration ready%>');
-		summary.textContent = parts.join(' · ');
-	},
-
-	message: function(text, level) {
-		var element = document.getElementById('efan-message');
-		element.textContent = text || '';
-		element.className = level === 'error' ? 'alert-message error' : 'alert-message notice';
-		element.style.display = text ? '' : 'none';
-	},
-
-	post: function(url, data, callback) {
-		var request = new XMLHttpRequest();
-		var completed = false;
-		var finish = function(result, status) {
-			if (completed) return;
-			completed = true;
-			callback(result, status);
-		};
-		request.open('POST', url, true);
-		request.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
-		request.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-		request.onreadystatechange = function() {
-			if (request.readyState !== 4) return;
-			var result;
-			try {
-				result = JSON.parse(request.responseText);
-			} catch (e) {
-				var contentType = request.getResponseHeader('Content-Type') || '<%:unknown content type%>';
-				var message = (request.status === 401 || request.status === 403)
-					? '<%:LuCI session expired; reload this page and sign in again.%>'
-					: '<%:LuCI endpoint returned a non-JSON response%>' + ' (HTTP ' + String(request.status || 0) + ', ' + contentType + ')';
-				result = {status: 'error', error: 'invalid_http_response', message: message, http_status: request.status};
-			}
-			finish(result, request.status);
-		};
-		request.onerror = function() {
-			finish({status: 'error', error: 'luci_network_error', message: '<%:Cannot reach the LuCI Efan endpoint%>'}, 0);
-		};
-		var body = Object.keys(data).map(function(key) {
-			return encodeURIComponent(key) + '=' + encodeURIComponent(data[key]);
-		}).join('&');
-		request.send(body);
-	},
-
-	serviceStatus: function(service) {
-		var status = service.status || service.last_fetch_status || '';
-		var labels = {
-			updated: '<%:Updated%>', cached: '<%:Cached%>', ready: '<%:Ready%>', not_fetched: '<%:Not fetched%>',
-			error: '<%:Failed%>', auth_invalid: '<%:Token expired%>'
-		};
-		var text = labels[status] || status;
-		if (service.error) text += ' (' + this.errorLabel(service.error) + ')';
-		return text;
-	},
-
-	accountStatus: function(status) {
-		var labels = {
-			Active: '<%:Active%>', active: '<%:Active%>', Pending: '<%:Pending%>', pending: '<%:Pending%>',
-			Suspended: '<%:Suspended%>', suspended: '<%:Suspended%>', Cancelled: '<%:Cancelled%>', cancelled: '<%:Cancelled%>',
-			Canceled: '<%:Cancelled%>', canceled: '<%:Cancelled%>', Terminated: '<%:Terminated%>', terminated: '<%:Terminated%>',
-			Expired: '<%:Expired%>', expired: '<%:Expired%>'
-		};
-		return labels[status] || status || '';
-	},
-
-	errorLabel: function(code) {
-		var labels = {
-			invalid_api_host: '<%:Efan API address is invalid%>', invalid_email: '<%:Email address is invalid%>',
-			invalid_password: '<%:Password is required%>', invalid_service: '<%:Service information is invalid%>',
-			storage_error: '<%:Cannot save the router cache%>', mihomo_missing: '<%:The x365-capable Mihomo core is not installed%>',
-			mihomo_validation_failed: '<%:The generated Mihomo configuration did not pass validation%>',
-			not_logged_in: '<%:No account is logged in%>', invalid_cache: '<%:The account cache is invalid%>',
-			invalid_header: '<%:The request header is invalid%>', response_too_large: '<%:The server response is too large%>',
-			network_error: '<%:Cannot connect to the Efan service%>', invalid_response: '<%:The server response is invalid%>',
-			invalid_config: '<%:The service configuration is invalid%>', decrypt_failed: '<%:Cannot decrypt the service configuration%>',
-			invalid_node: '<%:The x365 node is invalid%>', login_failed: '<%:Login failed; check the account and password%>',
-			service_auth_invalid: '<%:The service token has expired%>', refresh_failed: '<%:Some services failed to update%>',
-			client_missing: '<%:The Efan client is not installed%>', spawn_failed: '<%:Cannot start the Efan client%>',
-			invalid_client_response: '<%:The Efan client returned an invalid response%>', internal_error: '<%:Internal processing error%>',
-			luci_network_error: '<%:Cannot reach the LuCI Efan endpoint%>', invalid_http_response: '<%:LuCI returned an invalid response%>'
-		};
-		return labels[code] || (/^http_[0-9]+$/.test(code || '') ? '<%:Efan service returned an HTTP error%>' : (code || '<%:Unknown error%>'));
-	},
-
-	resultMessage: function(result, fallback) {
-		if (result && result.error) return this.errorLabel(result.error);
-		return (result && result.message) || fallback;
-	},
-
-	render: function(result) {
-		var table = document.getElementById('efan-services');
-		var wrapper = document.getElementById('efan-services-wrap');
-		var body = table.querySelector('tbody');
-		while (body.firstChild) body.removeChild(body.firstChild);
-		var services = result && Array.isArray(result.services) ? result.services.slice(0) : [];
-		if (result && result.all_config) {
-			services.unshift({
-				id: 'all', name: '<%:All services (selectable groups)%>', account_status: '',
-				status: result.all_config_exists ? 'ready' : 'not_fetched', config: result.all_config, nodes: ''
-			});
-		}
-		var self = this;
-		services.forEach(function(service) {
-			var row = document.createElement('tr');
-			var values = [
-				service.id == null ? '' : String(service.id),
-				service.name || '',
-				self.accountStatus(service.account_status),
-				self.serviceStatus(service),
-				service.nodes == null ? '' : String(service.nodes),
-				service.config || ''
-			];
-			values.forEach(function(value) {
-				var cell = document.createElement('td');
-				cell.textContent = value;
-				row.appendChild(cell);
-			});
-			body.appendChild(row);
-		});
-		wrapper.style.display = services.length ? '' : 'none';
-	},
-
-	authenticatedResult: function(result, operation) {
-		if (result.session_state === 'expired' || result.error === 'service_auth_invalid') {
-			this.forget();
-			this.render(result);
-			this.setState('expired', result);
-			this.message('<%:Service token expired. The account cache was removed; cached YAML files were preserved. Log in again.%>', 'error');
-			return;
-		}
-		if (result.status !== 'ok' || result.session_state !== 'logged_in') {
-			this.setState('error', result);
-			this.message(this.resultMessage(result, '<%:Efan operation failed%>'), 'error');
-			return;
-		}
-		if (result.email) {
-			document.getElementById('efan-email').value = result.email;
-			this.remember(result.email);
-		}
-		this.render(result);
-		this.setState('logged_in', result);
-		if (result.fetch_state === 'ready') {
-			this.message(operation === 'login' ? '<%:Logged in. Every service configuration is ready.%>' : '<%:Every service configuration was refreshed.%>', 'notice');
-		} else if (result.fetch_state === 'partial') {
-			this.message('<%:Some services failed to refresh; successful services and last-known-good configurations were preserved.%>', 'notice');
-		} else if (result.fetch_state === 'failed') {
-			this.message('<%:No service could be refreshed. The login is still cached and last-known-good configurations were preserved.%>', 'error');
-		} else {
-			this.message('', 'notice');
-		}
-	},
-
-	login: function() {
-		var email = this.email();
-		var passwordInput = document.getElementById('efan-password');
-		var password = passwordInput.value;
-		if (!/^[^\s@]+@[^\s@]+$/.test(email)) { this.message('<%:Please enter a valid email address%>', 'error'); return; }
-		if (!password) { this.message('<%:Please enter password%>', 'error'); return; }
-		passwordInput.value = '';
-		this.setState('logging_in');
-		this.message('<%:Logging in and fetching every service...%>', 'notice');
-		var self = this;
-		this.post(EFAN_URLS.login, {email: email, password: password}, function(result) {
-			password = '';
-			self.authenticatedResult(result, 'login');
-		});
-	},
-
-	refresh: function() {
-		if (this.state !== 'logged_in') return;
-		var email = this.email();
-		this.setState('refreshing');
-		this.message('<%:Refreshing every service...%>', 'notice');
-		var self = this;
-		this.post(EFAN_URLS.refresh, {email: email}, function(result) {
-			self.authenticatedResult(result, 'refresh');
-		});
-	},
-
-	status: function(silent) {
-		var self = this;
-		this.post(EFAN_URLS.status, {email: this.email()}, function(result) {
-			if (result.status === 'ok' && result.session_state === 'logged_in') {
-				if (result.email) document.getElementById('efan-email').value = result.email;
-				self.remember(result.email);
-				self.render(result);
-				self.setState('logged_in', result);
-				return;
-			}
-			if ((result.status === 'ok' && result.session_state === 'logged_out') || result.error === 'not_logged_in') {
-				self.forget();
-				self.render({services: []});
-				self.setState('logged_out');
-				if (!silent) self.message('<%:No Efan account is logged in on this router.%>', 'notice');
-				return;
-			}
-			self.setState('error', result);
-			self.message(self.resultMessage(result, '<%:Cannot read Efan account status%>'), 'error');
-		});
-	},
-
-	logout: function() {
-		if (this.state !== 'logged_in') return;
-		var email = this.email();
-		this.setState('logging_out');
-		var self = this;
-		this.post(EFAN_URLS.logout, {email: email}, function(result) {
-			if (result.status === 'ok') {
-				self.forget();
-				document.getElementById('efan-email').value = '';
-				self.render({services: []});
-				self.setState('logged_out');
-				self.message('<%:Logged out. The account and token cache was deleted; generated YAML configurations were preserved.%>', 'notice');
-			} else {
-				self.setState('logged_in');
-				self.message(self.resultMessage(result, '<%:Logout failed%>'), 'error');
-			}
-		});
-	}
-};
-
-document.addEventListener('DOMContentLoaded', function() { EfanAccount.init(); });
-//]]></script>
+</section>
+<script defer src="/cgi-bin/luci/admin/services/openclash/translate_js?f=efan_login&v=@OPENCLASH_VERSION@&l=<%=luci.i18n.context.lang%>"></script>

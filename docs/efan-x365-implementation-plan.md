@@ -14,7 +14,7 @@
 
 1. 固化 efanapp 1.0.40 DMG、Flutter AOT 和 `core.dylib` 的版本、哈希及导出符号。
 2. 记录并复验 API：
-   - `POST https://app.eod621808.com/v1/login`
+   - `POST https://api.efanapp.com/v1/login`（2026-12-23 已在新域名复验）
    - JSON 请求字段 `email`、`password`
    - 登录响应中的 `data.my_services[].access_token`
    - `GET /v1/app?flag=wassvpn`
@@ -137,6 +137,6 @@ proxies:
 4. 由 OpenClash 调用目标 Mihomo 核心校验并加载每份配置，检查进程状态、控制器状态、日志脱敏及所有文件权限。
 5. 对每个 service 至少验证 TCP/HTTP、TLS/HTTPS、DNS/UDP，并验证多 service 部分失败不会覆盖其他 service 的有效配置。
 6. 验证容器重启后的 token/config 缓存行为；验证登出及 401/403 会删除账号缓存但保留 YAML，5xx、超时和断网不会误删 token。
-7. 将无凭据、无 token 的测试命令、结果摘要和可复现步骤写入验收文档；敏感值只允许存在于容器内 `0600` 临时文件，并在测试结束后清除。
+7. 将脱敏测试命令、结果摘要和可复现步骤写入验收文档。登录密码通过管道传递，容器内的令牌和配置文件权限设为 `0600`，测试结束后清除测试数据。
 
 验收记录见 `docs/efan-x365-e2e.md`。

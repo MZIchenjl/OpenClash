@@ -1,13 +1,12 @@
 # Efan 登录、配置拉取与 OpenClash 转换
 
-本文档针对 efanapp 1.0.40 macOS arm64。接口和字段来自应用静态分析及真实成功请求，不包含猜测字段。
+OpenClash 使用 `https://api.efanapp.com` 登录和拉取配置。2026-12-23 在新域名复验，`POST /v1/login` 和 `GET /v1/app?flag=wassvpn` 均返回 HTTP 200，现有转换器可处理返回的 x365 节点。
 
 ## 证据基线
 
-- DMG SHA-256：`a14e2224bafcd152836efd8e4cbe0b4695d30a4e929d9056abeb1a811dd33c9e`
-- `core.dylib` SHA-256：`c15a0e31b1b1baa549976e0ff538bd5f46da26ff6e0db57c18f15a537a953939`
-- API host：静态 TLS SNI 和真实请求均确认 `https://app.eod621808.com`
-- 完整请求/响应 schema：见 `docs/efanapp-openapi.yaml`
+- efanapp 1.1.37 macOS DMG 的 SHA-256 为 `a73fa8a80b906f86f67a54cbebcb8a813c26cacd1ce56bdf6a692cdc70ef7d28`。安装包中可见新域名和 `/v1/app/login` 路径。下文记录的是 OpenClash 实测成功的请求路径。
+- 接口字段的原始基线来自 efanapp 1.0.40 macOS arm64 和当时的真实响应。DMG 的 SHA-256 为 `a14e2224bafcd152836efd8e4cbe0b4695d30a4e929d9056abeb1a811dd33c9e`，`core.dylib` 的 SHA-256 为 `c15a0e31b1b1baa549976e0ff538bd5f46da26ff6e0db57c18f15a537a953939`。
+- 请求和响应结构见 [OpenAPI](efanapp-openapi.yaml)，运行结果见 [端到端验收](efan-x365-e2e.md)。
 
 ## 处理流程
 
@@ -33,7 +32,7 @@ x365 节点 → Mihomo YAML
 
 ```http
 POST /v1/login HTTP/1.1
-Host: app.eod621808.com
+Host: api.efanapp.com
 Content-Type: application/json
 
 {"email":"user@example.com","password":"<password>"}
@@ -48,7 +47,7 @@ Content-Type: application/json
 - `data.my_services[].service_name`：显示名称。
 - `data.my_services[].access_token`：该服务配置拉取所用 token。
 
-密码只存在于 LuCI 请求、权限 `0600` 的一次性 JSON 文件和 HTTPS 登录请求中。客户端完成登录后删除请求文件，账号缓存不写入密码，也不保存当前流程不需要的账号级 token。
+LuCI 通过匿名管道把登录请求传给 Ruby，Ruby 通过标准输入把请求体交给 curl。密码只用于这次 HTTPS 登录。路由器为后续刷新保存邮箱、服务信息和对应的服务 token。
 
 ### 2. 拉取所有服务
 
@@ -56,7 +55,7 @@ Content-Type: application/json
 
 ```http
 GET /v1/app?flag=wassvpn HTTP/1.1
-Host: app.eod621808.com
+Host: api.efanapp.com
 Authorization: <当前 service 的 access_token 原值>
 Accept: application/json
 ```
@@ -92,7 +91,7 @@ Accept: application/json
 - URI 只接受已确认参数 `path`、`host`、`sni`、`pbk`、`sid`；缺失、重复或出现未知参数均拒绝。
 - 输出节点 `type: x365`，协议细节见 `docs/x365-protocol.md`。
 - 临时 YAML 必须先通过当前 x365 版 Mihomo 的 `-t` 校验，才允许原子替换最后有效配置。
-- Efan API 控制请求的 curl 子进程使用 OpenClash 防火墙预留的 GID 65534 旁路，避免“路由器自身代理”把登录/刷新请求递归送回当前代理。
+- 单服务和汇总配置的首条规则均为 `DOMAIN,api.efanapp.com,DIRECT`。路由器自身代理开启时，API 请求沿用 OpenClash 的 DNS 和 Fake-IP 处理流程。
 
 ## 最终配置长什么样
 
@@ -126,7 +125,7 @@ proxy-groups:
     proxies: [香港01]
 
 rules:
-  - DOMAIN,app.eod621808.com,DIRECT
+  - DOMAIN,api.efanapp.com,DIRECT
   - MATCH,Efan - 主服务
 ```
 
@@ -153,20 +152,18 @@ proxy-groups:
   - name: Efan - <service-id> Auto
     type: url-test
 rules:
-  - DOMAIN,app.eod621808.com,DIRECT
+  - DOMAIN,api.efanapp.com,DIRECT
   - MATCH,Efan Services
 ```
 
 ## LuCI 页面状态
 
-- 未登录：账号和密码可输入；只启用“登录并拉取全部服务”。
-- 登录中/刷新中/退出中：相关字段和按钮锁定，显示进行中的明确状态。
-- 已登录：账号从路由器缓存恢复并锁定；隐藏密码和登录按钮，只显示“刷新全部服务”和“退出”。
-- 部分失败：逐 service 显示失败码，成功文件和最后有效文件继续保留。
-- token 失效：显示“登录已失效”，删除账号缓存，恢复登录表单，已生成 YAML 继续显示为缓存文件。
-- LuCI session、HTTP 非 JSON、网络错误和服务端错误分别显示，不再统一显示 `Invalid server response`。
+页面从路由器上的 `/etc/openclash/efan-*.json` 恢复最近更新的账号，更换浏览器或重启后仍然可用。读取状态失败时可点击“重试”。
 
-页面初始化会调用后端发现 `/etc/openclash/efan-*.json`，因此重启路由器或更换浏览器后仍能恢复登录状态；浏览器 localStorage 只作为账号输入便利，不是登录状态的权威来源。
+- 按回车或点击“登录”会拉取全部服务。提交后清空密码，操作期间锁定按钮。
+- 登录后显示服务、节点数、拉取状态和配置文件。可点击“更新全部服务”，或进入“配置管理”选择单服务或汇总配置。
+- 拉取失败时逐项显示原因，保留已有配置。服务令牌失效时恢复登录表单。
+- 点击“退出账号”并确认后删除路由器上的账号缓存，保留已有配置。
 
 ## 缓存和失效规则
 
@@ -180,8 +177,8 @@ rules:
 
 ### 自动更新
 
-“Efan 账号”页提供独立的“自动更新 Efan 订阅”开关，并采用与 GEOIP 更新相同的“每周星期几 + 每天几点”选择方式。设置保存在 OpenClash UCI 的 `efan_auto_update`、`efan_update_week_time` 与 `efan_update_day_time` 字段中。OpenClash 会把任务写入自身管理的 crontab；任务会刷新路由器中记住的全部 Efan 账号，并对每个账号拉取全部 service。
+在“Efan 账号”页打开“自动更新 Efan 订阅”，选择更新周期和执行时间，然后点击“应用配置”。设置保存到 UCI 的 `efan_auto_update`、`efan_update_week_time` 与 `efan_update_day_time`。OpenClash 通过 crontab 刷新全部已缓存账号的所有服务。
 
-页面同时显示上次成功更新时间、上次执行时间和执行状态。自动任务将这些信息持久化在 `efan_last_update_time`、`efan_last_update_attempt` 与 `efan_last_update_status` 中。失败或部分失败不会覆盖上次成功更新时间。
+页面显示上次自动更新的时间和结果。若最近一次更新失败或部分失败，还会显示上次成功时间。对应的 UCI 字段为 `efan_last_update_attempt`、`efan_last_update_status` 和 `efan_last_update_time`。
 
-自动任务使用独立文件锁防止重叠。若服务鉴权失效，账号 Token 缓存按既有规则删除，已经生成的 YAML 继续保留；若当前活动配置是 `efan-*.yaml` 且内容确实发生变化，则通过 OpenClash 的任务计数器安排安全重启，使新配置生效。自动任务日志仅记录账号和服务数量，不记录邮箱、Token 或密码。
+登录、手动刷新、退出和定时刷新共用写锁。自动任务通过 OpenClash 的 `job_start`、`job_lock` 和 `job_done` 协调执行，仅在活动的 `efan-*.yaml` 内容变化时请求重启。任务日志记录执行结果和数量。

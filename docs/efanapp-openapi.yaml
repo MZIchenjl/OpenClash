@@ -4,7 +4,10 @@ info:
   version: 1.0.40
   description: |
     OpenAPI document reconstructed from efanapp 1.0.40 (macOS arm64)
-    and verified against live responses on 2026-08-06.
+    and verified against live responses on 2026-08-06. The server URL
+    was updated from efanapp 1.1.37. On 2026-12-23, OpenClash verified
+    POST /v1/login and GET /v1/app?flag=wassvpn on that host. The schemas
+    and evidence labels describe the original 1.0.40 baseline.
 
     Authentication uses two token levels:
     1. `POST /v1/login` returns an account token and service records.
@@ -12,7 +15,7 @@ info:
        `access_token` as the raw `Authorization` header value.
 
     The value is not automatically prefixed with `Bearer `.
-    The official client also emits `x-did`, `x-sig`, `User-Agent`,
+    The 1.0.40 client also emits `x-did`, `x-sig`, `User-Agent`,
     `Accept-Language`, and `Content-Language`; live verification showed
     that `x-did` and `x-sig` were not required for the operations below.
 
@@ -22,8 +25,8 @@ info:
     No request field, method, path, host, or token placement in this document is inferred.
 
 servers:
-  - url: https://app.eod621808.com
-    description: API host observed in the application's TLS SNI and verified by live requests
+  - url: https://api.efanapp.com
+    description: Efan API host verified for OpenClash login and service refresh
 
 tags:
   - name: Public configuration

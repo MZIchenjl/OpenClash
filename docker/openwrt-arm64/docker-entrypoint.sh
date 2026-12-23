@@ -66,6 +66,16 @@ uci set network.docker.gateway="$docker_gateway"
 uci add_list network.docker.dns=127.0.0.11
 uci -q commit network
 
+# Docker 挂载的 resolv.conf 覆盖了 OpenWrt 的本地解析器。让应用通过
+# dnsmasq 查询，避免宿主机和容器的 Fake-IP 分配互相冲突。
+printf 'nameserver 127.0.0.1\n' > /etc/resolv.conf
+case "$(uci -q get openclash.config.lan_interface_name || true)" in
+  ''|0)
+    uci set openclash.config.lan_interface_name=eth0
+    uci -q commit openclash
+    ;;
+esac
+
 # 只允许 Docker 暴露出来的宿主端口进入容器；未映射端口仍由 Docker 隔离。
 while :; do
   docker_zone=$(uci -q show firewall | sed -n "s/^firewall\.\([^.=]*\)\.name='docker'$/\1/p" | head -n 1)

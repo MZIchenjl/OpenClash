@@ -1,0 +1,194 @@
+/* Account actions are immediate. The schedule below uses the native LuCI fields. */
+.cbi-tabcontainer[data-tab="efan"][data-tab-active="true"] {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 20px;
+    align-items: center;
+    padding-block: 4px 12px;
+}
+
+#efan-panel {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 20px 24px;
+    border: 1px solid var(--border-light);
+    border-radius: var(--radius-lg);
+    background: var(--bg-white);
+    color: var(--text-primary);
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+#efan-panel [hidden] { display: none !important; }
+#efan-panel :is(.efan-header, .efan-identity, .efan-title-line, .efan-actions, .efan-overview, .efan-overview a) {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+#efan-panel :is(.efan-header, .efan-overview) { justify-content: space-between; flex-wrap: wrap; }
+#efan-panel .efan-identity, #efan-panel .efan-identity > div { min-width: 0; }
+#efan-panel .efan-title-line { flex-wrap: wrap; gap: 4px 12px; }
+#efan-panel .efan-avatar {
+    box-sizing: content-box;
+    padding: 10px;
+    flex-shrink: 0;
+    color: var(--primary-color);
+    background: var(--primary-a10);
+    border-radius: 50%;
+}
+#efan-panel h3 { font-size: 17px; font-weight: 600; margin: 0; padding: 0; color: inherit; line-height: 1.4; }
+#efan-account-email, #efan-account-state, #efan-panel .efan-hint, #efan-panel .efan-overview {
+    color: var(--text-secondary);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+#efan-account-state::before {
+    content: "";
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    margin: 0 6px 2px 0;
+    background: currentColor;
+}
+#efan-panel :is([data-state="logged_in"], [data-state="updated"], [data-state="ready"], [data-type="success"]) { color: var(--success-color); }
+#efan-panel :is([data-state="expired"], [data-state="error"], [data-state="auth_invalid"], [data-type="error"]) { color: var(--error-color); }
+#efan-panel .efan-fields {
+    display: grid;
+    grid-template-columns: 1fr 1fr auto;
+    align-items: end;
+    gap: 16px;
+    margin-top: 18px;
+}
+#efan-panel label { display: block; margin: 0; padding: 0; font-size: 13px; font-weight: 500; color: inherit; }
+#efan-panel input, #efan-panel button {
+    box-sizing: border-box;
+    height: 38px;
+    font-size: 14px;
+    font-family: inherit;
+    border: 1px solid var(--border-light);
+    border-radius: var(--radius-sm);
+    background: var(--bg-white);
+    color: var(--text-primary);
+    margin: 0;
+}
+#efan-panel input { display: block; width: 100%; min-width: 0; max-width: none; margin-top: 6px; padding: 0 12px; }
+#efan-panel input:focus { outline: 0; border-color: var(--primary-color); box-shadow: 0 0 0 3px var(--primary-a10); }
+#efan-panel button {
+    display: inline-flex;
+    justify-content: center;
+    align-items: center;
+    gap: 6px;
+    padding: 0 16px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color .15s;
+}
+#efan-panel button:disabled { opacity: .65; cursor: wait; }
+#efan-panel button:hover:enabled { background-color: var(--bg-light); }
+#efan-panel .efan-primary { background: var(--primary-color); color: var(--text-on-primary); border-color: transparent; }
+#efan-panel .efan-primary:hover:enabled { background-color: #2563eb; }
+#efan-panel #efan-login-button { min-width: 112px; }
+#efan-panel .efan-secret { position: relative; }
+#efan-panel #efan-password { padding-right: 42px; }
+#efan-panel #efan-show-password {
+    position: absolute;
+    right: 1px;
+    top: 1px;
+    height: 36px;
+    width: 38px;
+    padding: 0;
+    border: none;
+    color: var(--text-secondary);
+}
+#efan-panel .efan-hint { margin: 10px 0 0; }
+#efan-message:not(:empty) { display: inline-block; margin-top: 12px; }
+#efan-panel #efan-retry { margin-left: 10px; height: 30px; color: var(--primary-color); }
+#efan-panel .efan-overview { margin: 18px 0 8px; }
+#efan-panel .efan-overview a { gap: 4px; color: var(--primary-color); }
+#efan-panel .efan-overview svg { transform: rotate(-90deg); }
+#efan-services { width: 100%; border-spacing: 0; border: none; margin: 0; table-layout: fixed; }
+#efan-services :is(th, td) {
+    padding: 12px 14px;
+    color: inherit;
+    background: transparent;
+    text-align: left;
+    border: 0;
+    vertical-align: middle;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+}
+#efan-services th { font-weight: 500; font-size: 13px; color: var(--text-secondary); background: var(--bg-light); }
+#efan-services th:nth-child(1) { width: 25%; }
+#efan-services th:nth-child(2) { width: 14%; }
+#efan-services th:nth-child(3) { width: 22%; }
+@media (min-width: 761px) {
+    #efan-services tr + tr td { border-top: 1px solid var(--border-light); }
+}
+#efan-services td:first-child { font-weight: 600; }
+#efan-services td:last-child { font: 12px/1.6 ui-monospace, monospace; user-select: all; }
+#efan-services small { display: block; color: var(--text-secondary); font-size: 12px; font-weight: normal; }
+
+.cbi-tabcontainer[data-tab="efan"] > .cbi-value {
+    display: inline-flex;
+    box-sizing: border-box;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 0;
+    margin: 0;
+    width: auto;
+    min-width: 0;
+    border: none;
+}
+.cbi-tabcontainer[data-tab="efan"] > .cbi-value > :is(.cbi-value-title, .cbi-value-field) {
+    flex: none;
+    width: auto;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+    text-align: left;
+}
+.cbi-tabcontainer[data-tab="efan"] .cbi-value select { width: auto; min-width: 96px; }
+.cbi-tabcontainer[data-tab="efan"] #cbi-openclash-config-_efan_last_update { margin-left: auto; font-size: 13px; flex-wrap: wrap; }
+#cbi-openclash-config-efan_auto_update input[type="checkbox"] {
+    appearance: none;
+    box-sizing: border-box;
+    display: block;
+    margin: 0;
+    width: 36px;
+    height: 21px;
+    padding: 3px;
+    border: 0;
+    border-radius: 14px;
+    background: #94a3b8;
+    cursor: pointer;
+}
+#cbi-openclash-config-efan_auto_update input[type="checkbox"]::before {
+    content: "";
+    display: block;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: white;
+}
+#cbi-openclash-config-efan_auto_update input[type="checkbox"]:checked { background: #3b82f6; }
+#cbi-openclash-config-efan_auto_update input[type="checkbox"]::after { content: none; }
+#cbi-openclash-config-efan_auto_update input[type="checkbox"]:checked::before { transform: translateX(15px); }
+
+@media (max-width: 760px) {
+    #efan-panel { padding: 16px; }
+    #efan-panel .efan-fields { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+    #efan-panel .efan-actions { width: 100%; flex-wrap: wrap; }
+    #efan-panel .efan-actions button { flex: 1 0 auto; }
+    #efan-panel #efan-refresh-button { flex-grow: 3; }
+    #efan-panel input, #efan-panel button { height: 42px; }
+    #efan-panel input { font-size: 16px; }
+    #efan-panel #efan-show-password { height: 40px; }
+    #efan-services, #efan-services tbody { display: block; }
+    #efan-services thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+    #efan-services tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; padding: 12px 0; border-top: 1px solid var(--border-light); }
+    #efan-services tr td { padding: 0; border: 0; }
+    #efan-services tr td:nth-child(n+3) { grid-column: 1 / -1; }
+    .cbi-tabcontainer[data-tab="efan"] > .cbi-value { justify-content: space-between; width: 100%; }
+}

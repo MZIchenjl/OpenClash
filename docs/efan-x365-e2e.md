@@ -1,8 +1,36 @@
 # Efan x365 / OpenClash 端到端验收
 
-验收日期：2026-08-11。所有账号、密码、service token、真实 UUID、公钥、short ID、节点 URI、服务器地址和 OpenClash 本地认证值均已从本文档及 Git 排除。
+## 2026-12-23 新域名与 LuCI 复验
 
-## 被测对象
+在 OpenWrt 25.12.5（`rockchip/armv8`、`aarch64_generic`）ARM64 Docker 容器内验证。镜像基于 0.47.156 APK，覆盖当前工作树的 `0.48.025-x365-v1`，使用 Ruby 3.4.13 和 `alpha-gce165c78-x365-v1`。验收内核与提交 `6cddff92` 的源码树一致。本轮覆盖 LuCI、OpenClash 和 Mihomo 的运行流程，实机和 SDK 发行包安装未测。
+
+| 验证步骤 | 结果 |
+|---|---|
+| 通过 LuCI 登录并获取服务 | `api.efanapp.com` 上的 `POST /v1/login` 和 `GET /v1/app?flag=wassvpn` 均返回 HTTP 200。真实账号 1 个服务、121 个可见 x365 节点 |
+| 分别加载单服务和汇总配置 | 两份配置都通过 `mihomo -t`，首条规则均为 `DOMAIN,api.efanapp.com,DIRECT`。OpenClash 切换并加载后各有 121 个 x365 节点 |
+| 选择节点和收发流量 | 抽测第 1、61、121 个节点，HTTP 和 HTTPS 均返回 204。两份配置均通过 SOCKS5 的同一 UDP 关联连续收到两次 DNS 回包 |
+| 运行中更新和重建容器 | 开启路由器自身代理时刷新成功。保留卷重建容器后恢复登录，账号缓存和原始 YAML 的哈希一致 |
+| 自动更新 | 页面选择每天 04:00 并应用，确认 crontab 条目，手动执行该任务后记录成功 |
+| 账号交互 | 回车登录、密码显示切换、阻止重复刷新、取消退出和确认退出均通过。浏览器检查覆盖桌面、320–390 px 手机宽度和深色主题 |
+| 缓存和退出 | 账号 JSON、两份 YAML 权限为 `0600`，登录密码未落盘。退出后账号缓存为 0，两份 YAML 哈希一致，代理仍返回 204。结束后删除专用测试卷 |
+
+按 [Docker 构建步骤](../docker/openwrt-arm64/README.md) 启动容器并运行 `./smoke-test.sh`，9 项检查全部通过。用 LuCI 的“Efan 账号”和“配置管理”复验上表。以下检查从 OpenClash 仓库根目录运行，多服务部分失败、401/403、超时、并发退出和备份损坏由本地测试模拟。
+
+```sh
+ruby tests/test_openclash_efan.rb
+node tests/test_efan_luci_ui.js
+node tests/test_config_switch.js
+sh tests/test_manual_update_only.sh
+sh tests/test_package_upgrade.sh
+go -C mihomo test -race -mod=readonly -tags with_gvisor \
+  ./transport/x365 ./component/tls ./adapter/outbound ./adapter ./constant
+```
+
+## 2026-08-11 历史验收
+
+以下记录对应 0.47.152。当前版本的凭据传递和路由方式见 [Efan 登录与配置流程](efanapp-flow.md)。
+
+### 被测对象
 
 - OpenWrt：24.10.8，`armsr/armv8`，`aarch64_generic`，Docker 原生 ARM64。
 - OpenClash：0.47.152 加本仓库 Efan 多 service 实现；最终验收包 `luci-app-openclash_0.47.152-x365_all.ipk` 的 SHA-256 为 `b614bd4b200fd80099bbaf577a552e9755c50ce6ef7a14c411b884a17d4bb920`。
@@ -11,7 +39,7 @@
 
 x86_64 也完成了 OpenWrt 24.10.8、完整 OpenClash IPK 和修改后 Mihomo 的安装/启动检查；x86 核心 SHA-256 为 `90e82d31e399f46b43f5d6316b391d84a94beed5f5a3b90c1f4cd902558eef14`。ARM Mac 上的 Docker/QEMU x86 模拟环境中，OpenWrt 的 Ruby 3.3 在执行 `ruby -v` 时即发生解释器级段错误，因此真实登录功能验收改在原生 ARM64 容器完成。该限制不发生在 ARM64 容器。
 
-## 真实账号验收结果
+### 真实账号验收结果
 
 | 项目 | 结果 | 证据摘要 |
 |---|---|---|
@@ -37,7 +65,7 @@ x86_64 也完成了 OpenWrt 24.10.8、完整 OpenClash IPK 和修改后 Mihomo �
 | 页面状态机 | 通过 | 未登录/登录中/已登录/刷新中/失效/错误的 DOM 状态测试通过；LuCI 状态端点为 JSON |
 | 退出清理 | 通过 | LuCI 返回 `logged_out`；账号 JSON 为 0，2 份 YAML 哈希不变，已加载代理继续返回 204 |
 
-## OpenClash 实际运行配置
+### OpenClash 实际运行配置
 
 OpenClash 读取 `efan-${user}-all.yaml` 后生成自己的活动配置。脱敏后的结构验证结果：
 
@@ -48,7 +76,7 @@ OpenClash 读取 `efan-${user}-all.yaml` 后生成自己的活动配置。脱敏
 - API host 的精确 DIRECT 规则位于 `MATCH,Efan Services` 之前。
 - OpenClash 增加的 dashboard secret 和本地 HTTP/SOCKS authentication 由 OpenClash 自己持久化，不写入 Efan 账号缓存。
 
-## 运行时发现并修复的问题
+### 运行时发现并修复的问题
 
 1. OpenWrt 24.10 的 LuCI ucode bridge 不接受旧式数值 `chmod` 参数。改为字符串 `"0700"`/`"0600"` 后，登录端点由 HTTP 500 恢复为 JSON。
 2. OpenWrt Ruby 3.3 在读取空 curl stderr 文件时可能返回 nil。读取结果显式 `to_s` 后，不再误报 network_error。
@@ -58,7 +86,7 @@ OpenClash 读取 `efan-${user}-all.yaml` 后生成自己的活动配置。脱敏
 6. Mihomo 创建 UDP PacketConn 后会取消建连 context；x365 stream 必须像 `net.Dialer` 返回的连接一样继续存活。真实服务端还可能等到首个数据报才返回 HTTP 状态，因此响应检查移动到第一次读取。
 7. 官方 `x_padding` 不是任意 padding：参数名、100–999 长度以及全 `X` 内容均从官方构造函数和运行时全局模板确认。
 
-## UDP 状态
+### UDP 状态
 
 真实 UDP 服务端回包已经完整确认：
 
@@ -69,7 +97,7 @@ OpenClash 读取 `efan-${user}-all.yaml` 后生成自己的活动配置。脱敏
 
 本地 HTTP/2 集成测试还覆盖服务端收到首个 UDP 数据报后才返回 HTTP 状态、Dial context 取消后 stream 继续存活、响应首包、两字节大端长度、截断排空、关闭和最大长度。
 
-## 自动化检查
+### 自动化检查
 
 ```text
 OpenClash Ruby tests: 10 tests, 55 assertions, 0 failures

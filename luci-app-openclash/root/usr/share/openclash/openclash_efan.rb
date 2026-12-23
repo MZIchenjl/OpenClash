@@ -8,13 +8,10 @@ require "uri"
 require "yaml"
 require "zlib"
 
-# Efan account and configuration client.
-#
-# Sensitive values are never accepted on the command line. Login reads a
-# mode-0600 JSON request file and deletes it before returning. curl receives
-# passwords and service tokens through mode-0600 files rather than argv.
+# LuCI and curl exchange credentials over stdin. The router keeps service tokens
+# for refreshes, while the password is used only for the login request.
 module OpenClashEfan
-  API_BASE = ENV.fetch("OPENCLASH_EFAN_API_BASE", "https://app.eod621808.com")
+  API_BASE = ENV.fetch("OPENCLASH_EFAN_API_BASE", "https://api.efanapp.com")
   ROOT = ENV.fetch("OPENCLASH_EFAN_ROOT", "/etc/openclash")
   CONFIG_DIR = File.join(ROOT, "config")
   CURL_BIN = ENV.fetch("OPENCLASH_EFAN_CURL", "curl")
@@ -62,7 +59,7 @@ module OpenClashEfan
     end
   end
 
-  HttpResult = Struct.new(:status, :body, :curl_exit, :curl_error)
+  HttpResult = Struct.new(:status, :body, :curl_exit)
 
   module_function
 
@@ -70,11 +67,12 @@ module OpenClashEfan
     Time.now.to_i
   end
 
-  def api_host
+  def api_base
     uri = URI.parse(API_BASE)
-    raise Error.new("invalid_api_host", "Efan API host is invalid") unless uri.host
+    allowed = uri.scheme == "https" || (uri.scheme == "http" && ENV["OPENCLASH_EFAN_ALLOW_HTTP"] == "1")
+    raise Error.new("invalid_api_host", "Efan API must use HTTPS") unless allowed && uri.host
 
-    uri.host
+    uri
   rescue URI::InvalidURIError
     raise Error.new("invalid_api_host", "Efan API host is invalid")
   end
@@ -130,144 +128,77 @@ module OpenClashEfan
       file.flush
       file.fsync
     end
-    File.chmod(mode, temp)
+    yield temp if block_given?
     File.rename(temp, path)
   rescue SystemCallError => e
     raise Error.new("storage_error", "cannot update #{File.basename(path)}: #{e.message}")
   ensure
-    File.delete(temp) if defined?(temp) && File.exist?(temp)
+    File.delete(temp) if temp && File.exist?(temp)
   end
 
-  # A converted file is never allowed to replace the last-known-good file
-  # until the exact Mihomo core used by OpenClash accepts it. Tests may opt out
-  # explicitly because the upstream Mihomo binary cannot parse type=x365.
-  def validate_mihomo_config(content)
-    return true if ENV["OPENCLASH_EFAN_SKIP_MIHOMO_VALIDATE"] == "1"
+  def write_config(path, yaml)
     binary = mihomo_bin
     unless File.file?(binary) && File.executable?(binary)
       raise Error.new("mihomo_missing", "the x365-capable Mihomo core is not installed")
     end
 
-    ensure_directories
-    temp = File.join(CONFIG_DIR, ".efan-validate-#{$$}-#{rand(1_000_000)}.yaml")
-    File.open(temp, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |file|
-      file.write(content)
-      file.flush
-      file.fsync
+    # Validate the exact file that will be renamed into place.
+    atomic_write(path, yaml) do |temp|
+      unless system(binary, "-t", "-f", temp, out: File::NULL, err: File::NULL)
+        raise Error.new("mihomo_validation_failed", "the generated Mihomo configuration is invalid")
+      end
     end
-    null = File.open(File::NULL, "w")
-    pid = Process.spawn(binary, "-t", "-f", temp, out: null, err: null)
-    _, process_status = Process.wait2(pid)
-    raise Error.new("mihomo_validation_failed", "the generated Mihomo configuration is invalid") unless process_status.success?
-
-    true
-  rescue Error
-    raise
-  rescue SystemCallError => e
-    raise Error.new("mihomo_validation_failed", "cannot validate the generated Mihomo configuration: #{e.class}")
-  ensure
-    null.close if defined?(null) && null && !null.closed?
-    File.delete(temp) if defined?(temp) && temp && File.file?(temp)
   end
 
   def read_json(path)
-    JSON.parse(File.binread(path))
+    JSON.parse(path == "-" ? $stdin.read : File.binread(path))
   rescue Errno::ENOENT
     raise Error.new("not_logged_in", "account cache does not exist")
   rescue JSON::ParserError
     raise Error.new("invalid_cache", "account cache is invalid")
   end
 
-  def curl_quote(value)
-    text = value.to_s
-    raise Error.new("invalid_header", "header contains a line break") if text.include?("\r") || text.include?("\n")
-
-    '"' + text.gsub("\\", "\\\\").gsub('"', '\\"') + '"'
-  end
-
   def http_request(method, path, body: nil, token: nil)
-    base = URI.parse(API_BASE)
-    unless %w[https http].include?(base.scheme) && base.host
-      raise Error.new("invalid_api_host", "Efan API host is invalid")
-    end
-    if base.scheme != "https" && ENV["OPENCLASH_EFAN_ALLOW_HTTP"] != "1"
-      raise Error.new("invalid_api_host", "Efan API must use HTTPS")
+    base = api_base
+    url = URI.join(base.to_s.delete_suffix("/") + "/", path.delete_prefix("/"))
+    if token&.match?(/[\r\n]/)
+      raise Error.new("invalid_header", "header contains a line break")
     end
 
-    work = File.join("/tmp", "openclash-efan-#{$$}-#{rand(1_000_000)}")
-    Dir.mkdir(work, 0o700)
-    config_file = File.join(work, "curl.conf")
-    response_file = File.join(work, "response")
-    body_file = File.join(work, "request.json")
-    error_file = File.join(work, "curl.error")
-    url = URI.join(API_BASE.end_with?("/") ? API_BASE : API_BASE + "/", path.sub(%r{\A/}, "")).to_s
-
+    # curl reads quoted options from stdin. JSON quoting also escapes embedded
+    # quotes and backslashes in the login body for curl's config parser.
+    options = ['header = "Accept: application/json"']
+    options << "header = #{JSON.generate("Authorization: #{token}")}" if token
     if body
-      File.open(body_file, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.write(body) }
+      options << 'header = "Content-Type: application/json"'
+      options << "data-raw = #{JSON.generate(body)}"
     end
-
-    lines = [
-      "silent",
-      "show-error",
-      "location",
-      "connect-timeout = 10",
-      "max-time = 30",
-      "request = #{curl_quote(method)}",
-      "url = #{curl_quote(url)}",
-      "header = #{curl_quote('Accept: application/json')}",
-      "output = #{curl_quote(response_file)}",
-      'write-out = "%{http_code}"'
-    ]
-    lines << "header = #{curl_quote('Content-Type: application/json')}" if body
-    lines << "header = #{curl_quote("Authorization: #{token}")}" if token
-    lines << "data-binary = #{curl_quote("@#{body_file}")}" if body
-    File.open(config_file, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |file|
-      file.write(lines.join("\n") + "\n")
+    args = [CURL_BIN, "-q", "--silent", "--config", "-", "--request", method,
+            "--connect-timeout", "10", "--max-time", "30", "--max-filesize", MAX_RESPONSE_BYTES.to_s,
+            "--write-out", "\n%{http_code}", url.to_s]
+    output = IO.popen(args, "r+", err: File::NULL) do |curl|
+      curl.puts(options)
+      curl.close_write
+      curl.read(MAX_RESPONSE_BYTES + 5).to_s
     end
-
-    read_pipe, write_pipe = IO.pipe
-    error_io = File.open(error_file, File::WRONLY | File::CREAT | File::EXCL, 0o600)
-    pid = Process.spawn(
-      CURL_BIN,
-      "--config",
-      config_file,
-      out: write_pipe,
-      err: error_io
-    )
-    write_pipe.close
-    status_text = read_pipe.read
-    read_pipe.close
-    _, process_status = Process.wait2(pid)
-    error_io.close
-    curl_error = File.exist?(error_file) ? File.binread(error_file, 2048).to_s.strip : ""
-    response = File.exist?(response_file) ? File.binread(response_file, MAX_RESPONSE_BYTES + 1).to_s : ""
-    raise Error.new("response_too_large", "Efan API response is too large") if response.bytesize > MAX_RESPONSE_BYTES
-
-    status = status_text.to_s[/\d{3}\z/].to_i
-    HttpResult.new(status, response, process_status.exitstatus, curl_error)
-  rescue Error
-    raise
-  rescue StandardError => e
-    raise Error.new("network_error", "Efan API request failed: #{e.message}")
-  ensure
-    if defined?(work) && work && work.start_with?("/tmp/openclash-efan-") && Dir.exist?(work)
-      Dir.entries(work).each do |entry|
-        next if entry == "." || entry == ".."
-        candidate = File.join(work, entry)
-        File.delete(candidate) if File.file?(candidate)
-      end
-      Dir.rmdir(work) rescue nil
+    exit_code = $?.exitstatus
+    response, _, status = output.rpartition("\n")
+    if exit_code == 63 || output.bytesize > MAX_RESPONSE_BYTES + 4
+      raise Error.new("response_too_large", "Efan API response is too large")
     end
+    HttpResult.new(status.to_i, response, exit_code)
+  rescue SystemCallError, IOError
+    raise Error.new("network_error", "Efan API request failed")
   end
 
   def parse_json_response(result)
-    if result.curl_exit != 0
-      message = result.curl_error.empty? ? "curl exit #{result.curl_exit}" : result.curl_error
-      raise Error.new("network_error", message[0, 300])
-    end
+    raise Error.new("network_error", "Efan API request failed") unless result.curl_exit == 0
     raise Error.new("http_#{result.status}", "Efan API returned HTTP #{result.status}") unless result.status.between?(200, 299)
 
-    JSON.parse(result.body)
+    response = JSON.parse(result.body)
+    raise Error.new("invalid_response", "Efan API returned an invalid object") unless response.is_a?(Hash)
+
+    response
   rescue JSON::ParserError
     raise Error.new("invalid_response", "Efan API returned invalid JSON")
   end
@@ -327,14 +258,7 @@ module OpenClashEfan
   end
 
   def safe_yaml_load(text)
-    if YAML.respond_to?(:safe_load)
-      YAML.safe_load(text, permitted_classes: [], permitted_symbols: [], aliases: false)
-    else
-      YAML.load(text)
-    end
-  rescue ArgumentError
-    # Psych versions shipped by older OpenWrt releases use positional args.
-    YAML.safe_load(text, [], [], false)
+    YAML.safe_load(text)
   rescue Psych::Exception => e
     raise Error.new("invalid_config", "decrypted proxy YAML is invalid: #{e.class}")
   end
@@ -450,7 +374,7 @@ module OpenClashEfan
         {"name" => group_name, "type" => "select", "proxies" => [auto_group_name] + names},
         {"name" => auto_group_name, "type" => "url-test", "url" => "https://www.gstatic.com/generate_204", "interval" => 300, "proxies" => names}
       ],
-      "rules" => ["DOMAIN,#{api_host},DIRECT"] + domain_rules(source["direct_domain"], "DIRECT") +
+      "rules" => ["DOMAIN,#{api_base.host},DIRECT"] + domain_rules(source["direct_domain"], "DIRECT") +
         domain_rules(source["proxy_domain"], group_name) + ["MATCH,#{group_name}"]
     }
 
@@ -468,6 +392,7 @@ module OpenClashEfan
   # be selected without switching the active configuration.
   def build_all_config(email, services)
     proxies = []
+    used_names = {}
     service_groups = []
     service_choices = []
     nameservers = []
@@ -492,10 +417,11 @@ module OpenClashEfan
         proxy["name"] = "#{service_name} / #{raw_proxy['name']}"
         suffix = 2
         candidate = proxy["name"]
-        while proxies.any? { |item| item["name"] == candidate }
+        while used_names.key?(candidate)
           candidate = "#{proxy['name']} ##{suffix}"
           suffix += 1
         end
+        used_names[candidate] = true
         proxy["name"] = candidate
         proxies << proxy
         node_names << candidate
@@ -528,7 +454,7 @@ module OpenClashEfan
       "proxy-groups" => [
         {"name" => "Efan Services", "type" => "select", "proxies" => service_choices}
       ] + service_groups,
-      "rules" => ["DOMAIN,#{api_host},DIRECT", "MATCH,Efan Services"]
+      "rules" => ["DOMAIN,#{api_base.host},DIRECT", "MATCH,Efan Services"]
     }
     nameservers = nameservers.compact.map(&:to_s).reject(&:empty?).uniq
     default_nameservers = default_nameservers.compact.map(&:to_s).reject(&:empty?).uniq
@@ -544,45 +470,38 @@ module OpenClashEfan
     return nil unless yaml
 
     path = all_config_path(email)
-    validate_mihomo_config(yaml)
-    atomic_write(path, yaml, 0o600)
+    write_config(path, yaml)
     path
+  end
+
+  def service_info(email, service)
+    path = config_path(email, service["id"])
+    exists = File.file?(path)
+    {
+      "id" => service["id"],
+      "name" => service["service_name"],
+      "account_status" => service["status"],
+      "nodes" => exists ? service["last_node_count"] : nil,
+      "config" => path,
+      "config_exists" => exists
+    }
   end
 
   def fetch_service(email, service, udp: true)
     result = http_request("GET", "/v1/app?flag=wassvpn", token: service.fetch("access_token"))
-    if [401, 403].include?(result.status)
-      return {
-        "id" => service["id"],
-        "name" => service["service_name"],
-        "account_status" => service["status"],
-        "status" => "auth_invalid",
-        "http_status" => result.status
-      }
+    if result.curl_exit == 0 && [401, 403].include?(result.status)
+      return service_info(email, service).merge("status" => "auth_invalid", "http_status" => result.status)
     end
-    app_data = parse_json_response(result)
-    yaml = convert_config(app_data, service, udp: udp)
-    target = config_path(email, service["id"])
-    validate_mihomo_config(yaml)
-    atomic_write(target, yaml, 0o600)
-    {
-      "id" => service["id"],
-      "name" => service["service_name"],
-      "account_status" => service["status"],
+
+    yaml = convert_config(parse_json_response(result), service, udp: udp)
+    write_config(config_path(email, service["id"]), yaml)
+    service_info(email, service).merge(
       "status" => "updated",
-      "config" => target,
       "nodes" => safe_yaml_load(yaml)["proxies"].length,
       "updated_at" => now
-    }
+    )
   rescue Error => e
-    {
-      "id" => service["id"],
-      "name" => service["service_name"],
-      "account_status" => service["status"],
-      "status" => "error",
-      "error" => e.code,
-      "message" => e.message
-    }
+    service_info(email, service).merge("status" => "error", "error" => e.code, "message" => e.message)
   end
 
   def refresh_cache(cache, udp: true)
@@ -591,25 +510,30 @@ module OpenClashEfan
     raise Error.new("invalid_cache", "account cache has no services") unless services.is_a?(Array)
 
     results = services.map { |service| fetch_service(email, service, udp: udp) }
-    update_all_config(email, services)
     if results.any? { |item| item["status"] == "auth_invalid" }
       File.delete(account_path(email)) if File.exist?(account_path(email))
     else
-      by_id = results.each_with_object({}) { |item, memo| memo[item["id"].to_s] = item }
-      services.each do |service|
-        item = by_id[service["id"].to_s]
+      services.zip(results) do |service, item|
         service["last_fetch_status"] = item["status"]
+        service["last_error"] = item["error"]
         service["last_fetched_at"] = item["updated_at"] if item["updated_at"]
         service["last_node_count"] = item["nodes"] if item["nodes"]
       end
       cache["updated_at"] = now
       atomic_write(account_path(email), JSON.pretty_generate(cache) + "\n", 0o600)
     end
+    update_all_config(email, services) if results.any? { |item| item["status"] == "updated" }
     results
   end
 
   def login(input_path, udp: true)
     request = read_json(input_path)
+    with_cache_lock { login_request(request, udp: udp) }
+  ensure
+    File.delete(input_path) if input_path && input_path != "-" && File.file?(input_path)
+  end
+
+  def login_request(request, udp: true)
     email = request["email"].to_s.strip.downcase
     password = request["password"]
     sanitize_user(email)
@@ -617,18 +541,13 @@ module OpenClashEfan
 
     result = http_request("POST", "/v1/login", body: JSON.generate("email" => email, "password" => password))
     response = parse_json_response(result)
-    unless response["code"].to_i.zero? && response["data"].is_a?(Hash)
-      message = response["message"].to_s
-      message = "login failed" if message.empty?
-      raise Error.new("login_failed", message[0, 300])
+    unless response["code"].to_s == "0" && response["data"].is_a?(Hash)
+      raise Error.new("login_failed", "login failed")
     end
     services = normalize_services(response["data"])
-    cache = {"schema" => 1, "email" => email, "services" => services, "updated_at" => now}
-    atomic_write(account_path(email), JSON.pretty_generate(cache) + "\n", 0o600)
+    cache = {"schema" => 1, "email" => email, "services" => services}
     results = refresh_cache(cache, udp: udp)
     operation_result(email, results)
-  ensure
-    File.delete(input_path) if input_path && File.file?(input_path)
   end
 
   def refresh(email, udp: true)
@@ -641,7 +560,7 @@ module OpenClashEfan
     Dir.glob(File.join(ROOT, "efan-*.json")).select { |path| File.file?(path) }.sort
   end
 
-  # Used by the watchdog. The aggregate intentionally contains no account
+  # Used by cron. The aggregate intentionally contains no account
   # identifiers or service tokens because it may be written to system logs.
   def refresh_all(udp: true)
     paths = account_cache_paths
@@ -708,18 +627,18 @@ module OpenClashEfan
     return discovered_status if email.to_s.strip.empty?
 
     cache = read_json(account_path(email))
-    services = cache.fetch("services", []).map do |service|
-      {
-        "id" => service["id"],
-        "name" => service["service_name"],
-        "account_status" => service["status"],
-        "status" => service["last_fetch_status"] || (File.file?(config_path(cache["email"], service["id"])) ? "cached" : "not_fetched"),
+    raise Error.new("invalid_cache", "account cache has no services") unless cache["services"].is_a?(Array)
+
+    services = cache["services"].map do |service|
+      info = service_info(cache["email"], service)
+      state = service["last_fetch_status"] || "cached"
+      state = "not_fetched" if !info["config_exists"] && state != "error"
+      info.merge(
+        "status" => state,
+        "error" => service["last_error"],
         "last_fetch_status" => service["last_fetch_status"],
-        "last_fetched_at" => service["last_fetched_at"],
-        "nodes" => service["last_node_count"],
-        "config" => config_path(cache["email"], service["id"]),
-        "config_exists" => File.file?(config_path(cache["email"], service["id"]))
-      }
+        "last_fetched_at" => service["last_fetched_at"]
+      )
     end
     {
       "status" => "ok",
@@ -735,14 +654,8 @@ module OpenClashEfan
 
   def fetch_summary(results)
     total = results.length
-    ready = results.count do |item|
-      %w[updated cached ready].include?(item["status"].to_s) ||
-        %w[updated cached ready].include?(item["last_fetch_status"].to_s) ||
-        (item["config_exists"] && item["last_fetch_status"].to_s.empty?)
-    end
-    auth_invalid = results.count do |item|
-      item["status"] == "auth_invalid" || item["last_fetch_status"] == "auth_invalid"
-    end
+    ready = results.count { |item| %w[updated cached ready].include?(item["status"]) }
+    auth_invalid = results.count { |item| item["status"] == "auth_invalid" }
     failed = total - ready - auth_invalid
     fetch_state = if auth_invalid.positive?
                     "auth_invalid"
@@ -805,30 +718,27 @@ module OpenClashEfan
     status(accounts.first["email"]).merge("accounts" => accounts)
   end
 
+  def with_cache_lock
+    ensure_directories
+    # Manual actions and cron must not race a logout or rewrite the same cache.
+    File.open(ROOT, "r") do |lock|
+      raise Error.new("busy", "Efan is busy") unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+
+      yield
+    end
+  end
+
   def run(argv)
-    command = argv.shift
-    result = case command
-             when "login"
-               input = argv.shift
-               raise Error.new("usage", "login requires a request file") unless input && argv.empty?
-               login(input)
-             when "refresh"
-               email = argv.shift
-               raise Error.new("usage", "refresh requires an email") unless email && argv.empty?
-               refresh(email)
-             when "refresh-all"
-               raise Error.new("usage", "refresh-all takes no arguments") unless argv.empty?
-               refresh_all
-             when "logout"
-               email = argv.shift
-               raise Error.new("usage", "logout requires an email") unless email && argv.empty?
-               logout(email)
-             when "status"
-               email = argv.shift
-               raise Error.new("usage", "status requires an email") unless email && argv.empty?
-               status(email)
-             else
-               raise Error.new("usage", "usage: openclash_efan.rb login REQUEST.json | refresh EMAIL | refresh-all | status EMAIL | logout EMAIL")
+    command, argument = argv
+    email = argument
+    email = read_json("-")["email"] if argument == "-" && command != "login"
+    result = case [command, argv.size]
+             when ["status", 2] then status(email)
+             when ["login", 2] then login(argument)
+             when ["refresh", 2] then with_cache_lock { refresh(email) }
+             when ["refresh-all", 1] then with_cache_lock { refresh_all }
+             when ["logout", 2] then with_cache_lock { logout(email) }
+             else raise Error.new("usage", "expected login REQUEST.json | refresh EMAIL | refresh-all | status EMAIL | logout EMAIL")
              end
     puts JSON.generate(result)
     0

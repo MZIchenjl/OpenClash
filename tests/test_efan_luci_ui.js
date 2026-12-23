@@ -50,157 +50,127 @@ assert(updater.includes('efan_last_update_status'), "Efan updater does not save 
 assert(chinesePo.includes('msgid "Efan Account"\nmsgstr "Efan 账号"'), "Efan tab has no Chinese translation");
 assert(chinesePo.includes('msgid "Refresh all services"\nmsgstr "更新全部服务"'), "Efan refresh button has no Chinese translation");
 assert(chinesePo.includes('msgid "Last Automatic Update"\nmsgstr "上次自动更新"'), "Efan last-update label has no Chinese translation");
-assert(template.includes('id="efan-login-button" onclick="EfanAccount.login()"><%:Login%>'), "Efan login button is not concise");
-assert(!template.includes('<%:Login and fetch all services%>'), "legacy login button text is still used");
-assert(template.includes('class="efan-table-wrap"'), "Efan services are not wrapped as a responsive table");
-assert(template.includes('border-collapse: collapse'), "Efan services table has no visible grid styling");
-const match = template.match(/<script[^>]*>([\s\S]*?)<\/script>/);
-assert(match, "Efan template script is missing");
+assert(template.includes('id="efan-login-button"'), "Efan login button missing");
+assert(template.includes('translate_js?f=efan_login'), "Efan script not loaded");
+const scriptPath = path.join(__dirname, "../luci-app-openclash/root/www/luci-static/resources/openclash/js/efan_login.js");
+const script = fs.readFileSync(scriptPath, "utf8")
+  .replace(/<%=url\(.*?"efan_(\w+)"\)%>/g, "/$1")
+  .replace(/<%:([\s\S]*?)%>/g, "$1");
 
-const script = match[1]
-  .replace(/<%=([\s\S]*?)%>/g, "/test-endpoint")
-  .replace(/<%:([\s\S]*?)%>/g, "translated");
-
-class FakeElement {
-  constructor(id) {
-    this.id = id;
-    this.style = {display: ""};
-    this.disabled = false;
-    this.readOnly = false;
-    this.value = "";
-    this.textContent = "";
-    this.className = "";
+class Element {
+  constructor() {
+    this.dataset = {};
     this.children = [];
-    this.tbody = null;
+    this.value = "";
+    this.validity = { valid: true };
+    this.textContent = "";
   }
 
-  appendChild(child) {
-    this.children.push(child);
+  addEventListener(event, callback) { this[event] = callback; }
+  setAttribute(key, value) { this[key] = value; }
+  appendChild(item) { this.children.push(item); }
+  replaceChildren() { this.children = []; }
+  insertRow() {
+    const row = new Element();
+    this.appendChild(row);
+    return row;
   }
-
-  removeChild(child) {
-    const index = this.children.indexOf(child);
-    if (index >= 0) this.children.splice(index, 1);
-  }
-
-  get firstChild() {
-    return this.children.length ? this.children[0] : null;
-  }
-
-  querySelector(selector) {
-    return selector === "tbody" ? this.tbody : null;
-  }
+  insertCell() { return this.insertRow(); }
+  querySelector() { return new Element(); }
+  focus() { this.focused = true; }
 }
 
-const elementIds = [
-  "efan-account-state",
-  "efan-account-summary",
-  "efan-email",
-  "efan-password-row",
-  "efan-password",
-  "efan-login-button",
-  "efan-refresh-button",
-  "efan-logout-button",
-  "efan-message",
-  "efan-services-wrap",
-  "efan-services"
-];
-const elements = Object.fromEntries(elementIds.map((id) => [id, new FakeElement(id)]));
-elements["efan-services"].tbody = new FakeElement("efan-services-body");
-
-const localValues = {};
+const elements = Object.fromEntries(Array.from(template.matchAll(/id="(efan-[\w-]+)"/g), m => [m[1], new Element()]));
+const field = name => elements["efan-" + name];
+const body = new Element();
+field("services").tBodies = [body];
+field("password").type = "password";
+const requests = [];
+let confirmed = false;
 const context = {
-  console,
-  Array,
-  Object,
-  String,
-  RegExp,
-  encodeURIComponent,
   document: {
-    getElementById: (id) => elements[id],
-    createElement: (tag) => new FakeElement(tag),
-    addEventListener: () => {}
+    getElementById: id => elements[id],
+    createElement: () => new Element()
   },
-  window: {
-    localStorage: {
-      getItem: (key) => localValues[key] || null,
-      setItem: (key, value) => { localValues[key] = value; },
-      removeItem: (key) => { delete localValues[key]; }
-    }
-  }
+  setTimeout, clearTimeout, URLSearchParams, AbortController,
+  ocConfirm: async () => confirmed,
+  ocSetBtnBusy: (btn, busy) => { btn.disabled = busy; },
+  fetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve }))
 };
-context.localStorage = context.window.localStorage;
-vm.runInNewContext(script, context, {filename: templatePath});
 
-const account = context.EfanAccount;
-assert(account, "EfanAccount was not initialized");
-
-account.setState("logged_out");
-assert.strictEqual(elements["efan-login-button"].style.display, "");
-assert.strictEqual(elements["efan-login-button"].disabled, false);
-assert.strictEqual(elements["efan-refresh-button"].style.display, "none");
-assert.strictEqual(elements["efan-logout-button"].style.display, "none");
-assert.strictEqual(elements["efan-password-row"].style.display, "");
-assert.strictEqual(elements["efan-email"].readOnly, false);
+async function respond(action, data, status = 200) {
+  const request = requests.shift();
+  assert(request, "missing request for " + action);
+  assert.equal(request.url, "/" + action);
+  assert.equal(request.options.method, "POST");
+  request.resolve({ ok: status === 200, status, json: async () => data });
+  await new Promise(resolve => setImmediate(resolve));
+}
 
 const loggedIn = {
-  status: "ok",
-  session_state: "logged_in",
-  service_count: 1,
-  ready_count: 1,
-  failed_count: 0,
-  all_config_exists: true,
-  all_config: "/etc/openclash/config/efan-test-all.yaml",
-  services: [{
-    id: 7,
-    name: "Test service",
-    account_status: "Active",
-    status: "updated",
-    nodes: 3,
-    config: "/etc/openclash/config/efan-test-7.yaml"
-  }]
+  status: "ok", session_state: "logged_in", email: "remembered@example.test", fetch_state: "ready",
+  ready_count: 1, all_config_exists: true, all_config: "/etc/openclash/config/efan-test-all.yaml",
+  services: [{ id: 7, name: "Test service", account_status: "Active", status: "updated", nodes: 3,
+    config: "/etc/openclash/config/efan-test-7.yaml" }]
 };
-account.setState("logged_in", loggedIn);
-assert.strictEqual(elements["efan-login-button"].style.display, "none");
-assert.strictEqual(elements["efan-refresh-button"].style.display, "");
-assert.strictEqual(elements["efan-refresh-button"].disabled, false);
-assert.strictEqual(elements["efan-logout-button"].style.display, "");
-assert.strictEqual(elements["efan-logout-button"].disabled, false);
-assert.strictEqual(elements["efan-password-row"].style.display, "none");
-assert.strictEqual(elements["efan-email"].readOnly, true);
 
-account.setState("refreshing", loggedIn);
-assert.strictEqual(elements["efan-refresh-button"].style.display, "");
-assert.strictEqual(elements["efan-refresh-button"].disabled, true);
-assert.strictEqual(elements["efan-logout-button"].disabled, true);
+async function test() {
+  vm.runInNewContext(script, context, { filename: scriptPath });
+  assert.equal(requests[0].options.body.get("email"), "");
+  await respond("status", null, 403);
+  assert.equal(field("retry").hidden, false);
+  assert.match(field("message").textContent, /LuCI session expired/);
+  field("retry").click();
+  await respond("status", { status: "ok", session_state: "logged_in" });
+  assert.equal(field("retry").hidden, false);
+  assert.match(field("message").textContent, /invalid response/);
+  field("retry").click();
+  await respond("status", loggedIn);
+  assert.equal(field("account-email").textContent, loggedIn.email);
+  assert(field("login").hidden && !field("actions").hidden);
+  assert.equal(body.children.length, 2);
+  assert.equal(body.children[0].children[3].textContent, "efan-test-7.yaml");
 
-account.render(loggedIn);
-assert.strictEqual(elements["efan-services-wrap"].style.display, "");
-assert.strictEqual(elements["efan-services"].tbody.children.length, 2);
-assert.strictEqual(account.accountStatus("Active"), "translated");
-assert.strictEqual(account.errorLabel("login_failed"), "translated");
-assert.strictEqual(account.errorLabel("http_503"), "translated");
+  field("refresh-button").click();
+  field("refresh-button").click();
+  assert.equal(requests.length, 1);
+  assert(field("refresh-button").disabled && field("logout-button").disabled);
+  assert.equal(requests[0].options.body.get("email"), loggedIn.email);
+  await respond("refresh", { status: "error", error: "network_error" });
+  assert(!field("refresh-button").disabled && !field("actions").hidden);
+  assert.equal(body.children.length, 2);
+  field("refresh-button").click();
+  await respond("refresh", { ...loggedIn, fetch_state: "partial", failed_count: 1,
+    services: [...loggedIn.services, { id: 8, name: "Other", status: "error", error: "http_503" }] });
+  assert.match(body.children[1].children[2].textContent, /503/);
+  field("refresh-button").click();
+  await respond("refresh", { status: "error", session_state: "expired", error: "service_auth_invalid" });
+  assert.equal(field("account-state").dataset.state, "expired");
+  assert(!field("login").hidden && field("actions").hidden);
+  assert.equal(field("email").value, loggedIn.email);
+  field("login-button").click();
+  assert(field("password").focused && !requests.length);
+  field("password").value = "sample+&=";
+  field("show-password").click();
+  assert.equal(field("password").type, "text");
+  let prevented = false;
+  field("login").keydown({ key: "Enter", target: { tagName: "INPUT" }, preventDefault: () => { prevented = true; } });
+  assert(prevented && field("login-button").disabled);
+  assert.equal(requests[0].options.body.get("password"), "sample+&=");
+  assert.equal(field("password").value, "");
+  assert.equal(field("password").type, "password");
+  await respond("login", loggedIn);
+  await field("logout-button").click();
+  assert.equal(requests.length, 0);
+  confirmed = true;
+  await field("logout-button").click();
+  await respond("logout", { status: "ok", session_state: "logged_out" });
+  assert(!field("login").hidden && field("actions").hidden);
+  assert(field("services-wrap").hidden && !field("email").value);
+  console.log("efan_luci_ui_tests: ok");
+}
 
-account.authenticatedResult({
-  status: "error",
-  session_state: "expired",
-  error: "service_auth_invalid",
-  service_count: 1,
-  services: []
-}, "refresh");
-assert.strictEqual(account.state, "expired");
-assert.strictEqual(elements["efan-login-button"].style.display, "");
-assert.strictEqual(elements["efan-refresh-button"].style.display, "none");
-
-elements["efan-email"].value = "";
-account.post = (_url, data, callback) => {
-  assert.strictEqual(data.email, "");
-  callback(Object.assign({email: "remembered@example.test"}, loggedIn), 200);
-};
-account.status(true);
-assert.strictEqual(account.state, "logged_in");
-assert.strictEqual(elements["efan-email"].value, "remembered@example.test");
-assert.strictEqual(localValues[account.storageKey], "remembered@example.test");
-assert.strictEqual(elements["efan-refresh-button"].disabled, false);
-
-console.log("efan_luci_ui_tests: ok");
+test().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

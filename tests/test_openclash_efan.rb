@@ -10,7 +10,7 @@ require "zlib"
 
 TEST_ROOT = Dir.mktmpdir("openclash-efan-test-")
 ENV["OPENCLASH_EFAN_ROOT"] = TEST_ROOT
-ENV["OPENCLASH_EFAN_SKIP_MIHOMO_VALIDATE"] = "1"
+ENV["OPENCLASH_EFAN_MIHOMO"] = "/usr/bin/true"
 load File.expand_path("../luci-app-openclash/root/usr/share/openclash/openclash_efan.rb", __dir__)
 
 class OpenClashEfanTest < Minitest::Test
@@ -65,7 +65,7 @@ class OpenClashEfanTest < Minitest::Test
     assert_equal TEST_PBK, proxy.dig("reality-opts", "public-key")
     assert_equal true, proxy["udp"]
     assert_equal ["https://1.1.1.1/dns-query"], output.dig("dns", "nameserver")
-    assert_equal "DOMAIN,app.eod621808.com,DIRECT", output.fetch("rules").first
+    assert_equal "DOMAIN,api.efanapp.com,DIRECT", output.fetch("rules").first
   end
 
   def test_login_fetches_every_service_and_writes_independent_configs
@@ -88,9 +88,9 @@ class OpenClashEfanTest < Minitest::Test
             ]
           }
         }
-        OpenClashEfan::HttpResult.new(200, JSON.generate(data), 0, "")
+        OpenClashEfan::HttpResult.new(200, JSON.generate(data), 0)
       else
-        OpenClashEfan::HttpResult.new(200, JSON.generate(app), 0, "")
+        OpenClashEfan::HttpResult.new(200, JSON.generate(app), 0)
       end
     end
 
@@ -98,7 +98,9 @@ class OpenClashEfanTest < Minitest::Test
     File.open(request, "w", 0o600) { |file| file.write(JSON.generate("email" => "user@example.com", "password" => "not-persisted")) }
     result = OpenClashEfan.login(request)
 
-    assert_equal ["service-token-a", "service-token-b"], calls.drop(1).map(&:last)
+    assert_equal ["POST", "/v1/login", nil], calls.first
+    assert_equal [["GET", "/v1/app?flag=wassvpn", "service-token-a"],
+                  ["GET", "/v1/app?flag=wassvpn", "service-token-b"]], calls.drop(1)
     assert_equal [101, 202], result.fetch("services").map { |item| item["id"] }
     assert_equal "logged_in", result["session_state"]
     assert_equal "ready", result["fetch_state"]
@@ -113,7 +115,7 @@ class OpenClashEfanTest < Minitest::Test
     assert_equal ["Efan - First (101)", "Efan - Second (202)"],
                  combined.fetch("proxy-groups").first.fetch("proxies")
     assert_equal ["First / Visible", "Second / Visible"], combined.fetch("proxies").map { |proxy| proxy["name"] }
-    assert_equal "DOMAIN,app.eod621808.com,DIRECT", combined.fetch("rules").first
+    assert_equal "DOMAIN,api.efanapp.com,DIRECT", combined.fetch("rules").first
     assert_equal "MATCH,Efan Services", combined.fetch("rules").last
 
     cache_text = File.binread(OpenClashEfan.account_path("user@example.com"))
@@ -122,12 +124,21 @@ class OpenClashEfanTest < Minitest::Test
     assert_equal 0o600, File.stat(OpenClashEfan.account_path("user@example.com")).mode & 0o777
   end
 
+  def test_deleted_config_is_not_shown_as_ready
+    cached = service(101, "First", "service-token").merge("last_fetch_status" => "updated", "last_node_count" => 4)
+    write_cache_for("user@example.com", [cached])
+    result = OpenClashEfan.status("")
+    assert_equal "not_fetched", result.dig("services", 0, "status")
+    assert_nil result.dig("services", 0, "nodes")
+    assert_equal 0, result["ready_count"]
+  end
+
   def test_auth_failure_deletes_account_cache_but_preserves_yaml
     write_cache
     config = OpenClashEfan.config_path("user@example.com", 101)
     File.write(config, "last-known-good\n")
     stub_http_request do |_method, _path, _options|
-      OpenClashEfan::HttpResult.new(401, "{}", 0, "")
+      OpenClashEfan::HttpResult.new(401, "{}", 0)
     end
 
     result = OpenClashEfan.refresh("user@example.com")
@@ -136,18 +147,59 @@ class OpenClashEfanTest < Minitest::Test
     assert_equal "last-known-good\n", File.binread(config)
   end
 
+  def test_incomplete_403_response_keeps_the_account_until_auth_failure_is_confirmed
+    write_cache
+    email = "user@example.com"
+    exit_code = 28
+    stub_http_request { OpenClashEfan::HttpResult.new(403, "", exit_code) }
+    assert_equal "network_error", OpenClashEfan.refresh(email).dig("services", 0, "error")
+    assert File.file?(OpenClashEfan.account_path(email))
+
+    exit_code = 0
+    assert_equal "expired", OpenClashEfan.refresh(email)["session_state"]
+    refute File.exist?(OpenClashEfan.account_path(email))
+  end
+
   def test_server_error_keeps_account_cache_and_yaml
     write_cache
     config = OpenClashEfan.config_path("user@example.com", 101)
     File.write(config, "last-known-good\n")
     stub_http_request do |_method, _path, _options|
-      OpenClashEfan::HttpResult.new(503, "{}", 0, "")
+      OpenClashEfan::HttpResult.new(503, "{}", 0)
     end
 
     result = OpenClashEfan.refresh("user@example.com")
     assert_equal "error", result.fetch("services").first["status"]
+    assert_equal true, result.dig("services", 0, "config_exists")
+    assert_equal "http_503", OpenClashEfan.status("").dig("services", 0, "error")
     assert File.exist?(OpenClashEfan.account_path("user@example.com"))
     assert_equal "last-known-good\n", File.binread(config)
+  end
+
+  def test_partial_refresh_preserves_previous_nodes_and_updates_the_combined_config
+    email = "user@example.com"
+    write_cache_for(email, [service(1, "One", "token-1"), service(2, "Two", "token-2")])
+    servers = [{"id" => 1, "name" => "Visible", "show" => 1}]
+    data = fixture_app_data(servers, {"Visible" => [fixture_uri("original")]})
+    stub_http_request { OpenClashEfan::HttpResult.new(200, JSON.generate(data), 0) }
+    OpenClashEfan.refresh(email)
+    saved = File.binread(OpenClashEfan.config_path(email, 2))
+
+    data = fixture_app_data(servers, {"Visible" => [fixture_uri("new")]})
+    stub_http_request do |_method, _path, options|
+      if options[:token] == "token-1"
+        OpenClashEfan::HttpResult.new(200, JSON.generate(data), 0)
+      else
+        OpenClashEfan::HttpResult.new(0, "", 28)
+      end
+    end
+    result = OpenClashEfan.refresh(email)
+    assert_equal "partial", result["fetch_state"]
+    assert_equal "network_error", result.dig("services", 1, "error")
+    assert_equal 1, result.dig("services", 1, "nodes")
+    assert_equal saved, File.binread(OpenClashEfan.config_path(email, 2))
+    combined = YAML.safe_load(File.binread(OpenClashEfan.all_config_path(email)))
+    assert_equal ["/new", "/original"], combined["proxies"].map { |node| node["path"] }
   end
 
   def test_refresh_all_updates_every_remembered_account_without_exposing_identifiers
@@ -159,7 +211,7 @@ class OpenClashEfanTest < Minitest::Test
     tokens = []
     stub_http_request do |_method, _path, options|
       tokens << options[:token]
-      OpenClashEfan::HttpResult.new(200, JSON.generate(app), 0, "")
+      OpenClashEfan::HttpResult.new(200, JSON.generate(app), 0)
     end
 
     result = OpenClashEfan.refresh_all
@@ -189,7 +241,7 @@ class OpenClashEfanTest < Minitest::Test
     config = OpenClashEfan.config_path("user@example.com", 101)
     File.write(config, "last-known-good\n")
     stub_http_request do |_method, _path, _options|
-      OpenClashEfan::HttpResult.new(401, "{}", 0, "")
+      OpenClashEfan::HttpResult.new(401, "{}", 0)
     end
 
     result = OpenClashEfan.refresh_all
@@ -217,6 +269,18 @@ class OpenClashEfanTest < Minitest::Test
     assert File.exist?(config)
   end
 
+  def test_logout_cannot_race_a_refresh
+    write_cache
+    email = "user@example.com"
+    OpenClashEfan.with_cache_lock do
+      output, = capture_io { assert_equal 1, OpenClashEfan.run(["logout", email]) }
+      assert_equal "busy", JSON.parse(output)["error"]
+      assert File.file?(OpenClashEfan.account_path(email))
+    end
+    capture_io { assert_equal 0, OpenClashEfan.run(["logout", email]) }
+    refute File.exist?(OpenClashEfan.account_path(email))
+  end
+
   def test_empty_status_discovers_router_cached_account
     write_cache
     result = OpenClashEfan.status("")
@@ -236,17 +300,18 @@ class OpenClashEfanTest < Minitest::Test
   end
 
   def test_mihomo_validation_is_required_before_replacement
-    ENV.delete("OPENCLASH_EFAN_SKIP_MIHOMO_VALIDATE")
+    path = OpenClashEfan.all_config_path("user@example.com")
+    File.write(path, "last-known-good")
     ENV["OPENCLASH_EFAN_MIHOMO"] = "/usr/bin/false"
 
     error = assert_raises(OpenClashEfan::Error) do
-      OpenClashEfan.validate_mihomo_config("proxies: []\n")
+      OpenClashEfan.write_config(path, "proxies: []\n")
     end
     assert_equal "mihomo_validation_failed", error.code
-    assert_empty Dir.glob(File.join(TEST_ROOT, "config", ".efan-validate-*"))
+    assert_equal "last-known-good", File.read(path)
+    assert_empty Dir.glob("#{path}.tmp.*")
   ensure
-    ENV["OPENCLASH_EFAN_SKIP_MIHOMO_VALIDATE"] = "1"
-    ENV.delete("OPENCLASH_EFAN_MIHOMO")
+    ENV["OPENCLASH_EFAN_MIHOMO"] = "/usr/bin/true"
   end
 
   private

@@ -6304,41 +6304,50 @@ function action_add_age_config()
 	HTTP.write_json({status = "success"})
 end
 
+local EFAN_CLIENT = "/usr/share/openclash/openclash_efan.rb"
+
 local function efan_json_error(code, message)
 	return {status = "error", error = code, message = message}
 end
 
-local function run_efan_client(command, argument)
+local function run_efan_client(command, request)
 	if not nixio.fs.access(EFAN_CLIENT) then
 		return efan_json_error("client_missing", "Efan client is not installed")
 	end
+	-- rpcd can leave fd 0 free. Allocate the response reader first so closing
+	-- the original request reader after dup() cannot close Ruby's stdin.
 	local fdi, fdo = nixio.pipe()
-	if not fdi or not fdo then
-		if fdi then fdi:close() end
-		if fdo then fdo:close() end
-		return efan_json_error("spawn_failed", "cannot create Efan client pipe")
+	if not fdi then return efan_json_error("spawn_failed", "cannot create response pipe") end
+	local input, writer = nixio.pipe()
+	if not input then
+		fdi:close()
+		fdo:close()
+		return efan_json_error("spawn_failed", "cannot create request pipe")
 	end
 
 	local pid = nixio.fork()
 	if pid == 0 then
+		writer:close()
 		fdi:close()
+		nixio.dup(input, nixio.stdin)
 		nixio.dup(fdo, nixio.stdout)
+		input:close()
+		fdo:close()
 		local null = nixio.open("/dev/null", "w")
 		if null then nixio.dup(null, nixio.stderr) end
-		fdo:close()
-		if argument then
-			nixio.exec("/usr/bin/ruby", EFAN_CLIENT, command, argument)
-		else
-			nixio.exec("/usr/bin/ruby", EFAN_CLIENT, command)
-		end
+		nixio.exec("/usr/bin/ruby", EFAN_CLIENT, command, "-")
 		os.exit(127)
-	elseif not pid or pid < 0 then
-		fdi:close()
-		fdo:close()
-		return efan_json_error("spawn_failed", "cannot start Efan client")
 	end
 
+	input:close()
 	fdo:close()
+	if not pid or pid < 0 then
+		writer:close()
+		fdi:close()
+		return efan_json_error("spawn_failed", "cannot start Efan client")
+	end
+	writer:writeall(json.stringify(request))
+	writer:close()
 	local chunks = {}
 	local size = 0
 	while true do
@@ -6364,18 +6373,6 @@ local function run_efan_client(command, argument)
 	return result
 end
 
-local function efan_write_login_request(email, password)
-	nixio.fs.mkdir(EFAN_REQUEST_DIR)
-	nixio.fs.chmod(EFAN_REQUEST_DIR, "0700")
-	local name = string.format("login-%d-%d.json", nixio.getpid(), math.random(100000, 999999))
-	local path = EFAN_REQUEST_DIR .. "/" .. name
-	if not fs.writefile(path, json.stringify({email = email, password = password})) then
-		return nil
-	end
-	nixio.fs.chmod(path, "0600")
-	return path
-end
-
 local function efan_log_result(operation, result)
 	local function safe_field(value)
 		return tostring(value or "-"):gsub("[^%w%._:%-]", "_"):sub(1, 64)
@@ -6392,49 +6389,38 @@ local function efan_log_result(operation, result)
 	SYS.call("printf '%s\\n' " .. UTIL.shellquote(runtime_log) .. " >> /tmp/openclash.log")
 end
 
-function efan_login()
-	local email = (HTTP.formvalue("email") or ""):gsub("^%s+", ""):gsub("%s+$", "")
-	local password = HTTP.formvalue("password") or ""
+local function efan_action(command)
+	local email = (HTTP.formvalue("email") or ""):match("^%s*(.-)%s*$")
+	local request = { email = email }
 	local result
-	if email == "" or #email > 254 or not email:match("^[^%s@]+@[^%s@]+$") then
-		result = efan_json_error("invalid_email", "email format is invalid")
-	elseif password == "" or #password > 4096 then
-		result = efan_json_error("invalid_password", "password is required")
-	else
-		local request_path = efan_write_login_request(email, password)
-		password = nil
-		if not request_path then
-			result = efan_json_error("storage_error", "cannot create a secure login request")
-		else
-			result = run_efan_client("login", request_path)
-			nixio.fs.unlink(request_path)
+	if command == "login" then
+		request.password = HTTP.formvalue("password") or ""
+		if #email > 254 or not email:match("^[^%s@]+@[^%s@]+$") then
+			result = efan_json_error("invalid_email", "email format is invalid")
+		elseif request.password == "" or #request.password > 4096 then
+			result = efan_json_error("invalid_password", "password is required")
 		end
 	end
-	efan_log_result("login", result)
+	result = result or run_efan_client(command, request)
+	if command ~= "status" then efan_log_result(command, result) end
 	HTTP.prepare_content("application/json")
 	HTTP.write_json(result)
+end
+
+function efan_login()
+	efan_action("login")
 end
 
 function efan_refresh()
-	local email = HTTP.formvalue("email") or ""
-	local result = run_efan_client("refresh", email)
-	efan_log_result("refresh", result)
-	HTTP.prepare_content("application/json")
-	HTTP.write_json(result)
+	efan_action("refresh")
 end
 
 function efan_status()
-	local email = HTTP.formvalue("email") or ""
-	HTTP.prepare_content("application/json")
-	HTTP.write_json(run_efan_client("status", email))
+	efan_action("status")
 end
 
 function efan_logout()
-	local email = HTTP.formvalue("email") or ""
-	local result = run_efan_client("logout", email)
-	efan_log_result("logout", result)
-	HTTP.prepare_content("application/json")
-	HTTP.write_json(result)
+	efan_action("logout")
 end
 
 function oix_login_info_save()
