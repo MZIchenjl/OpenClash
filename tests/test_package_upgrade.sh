@@ -9,6 +9,7 @@ trap 'rm -rf "$TEST_ROOT"' EXIT HUP INT TERM
 
 CONFIG_FILE="$TEST_ROOT/etc/config/openclash"
 DATA_DIR="$TEST_ROOT/etc/openclash"
+ACCOUNT_CACHE="$DATA_DIR/efan-saved@example.test.json"
 BACKUP_DIR="$TEST_ROOT/etc/openclash-upgrade-backup"
 UPGRADE_LOG="$TEST_ROOT/etc/openclash-upgrade.log"
 
@@ -18,6 +19,9 @@ printf '%s\n' 'historical yaml' > "$DATA_DIR/config/history.yaml"
 printf '%s\n' 'custom rule' > "$DATA_DIR/custom/rule.list"
 printf '%s\n' 'history state' > "$DATA_DIR/history/state.db"
 printf '%s\n' 'old package core' > "$DATA_DIR/core/clash_meta"
+printf '%s\n' '{"schema":1,"email":"saved@example.test","services":[{"id":1,"access_token":"fixture-only"}]}' > "$ACCOUNT_CACHE"
+chmod 0600 "$ACCOUNT_CACHE"
+cp "$ACCOUNT_CACHE" "$TEST_ROOT/account-before-upgrade"
 
 run_helper() {
 	OPENCLASH_UPGRADE_BACKUP_DIR="$BACKUP_DIR" \
@@ -42,6 +46,7 @@ fi
 printf '%s\n' 'new package default config' > "$CONFIG_FILE"
 printf '%s\n' 'new package core' > "$DATA_DIR/core/clash_meta"
 printf '%s\n' 'replaced yaml' > "$DATA_DIR/config/history.yaml"
+rm "$ACCOUNT_CACHE"
 [ "$(run_helper restore)" = 1 ]
 
 grep -qx 'config openclash preserved' "$CONFIG_FILE"
@@ -49,6 +54,8 @@ grep -qx 'historical yaml' "$DATA_DIR/config/history.yaml"
 grep -qx 'custom rule' "$DATA_DIR/custom/rule.list"
 grep -qx 'history state' "$DATA_DIR/history/state.db"
 grep -qx 'new package core' "$DATA_DIR/core/clash_meta"
+cmp -s "$TEST_ROOT/account-before-upgrade" "$ACCOUNT_CACHE"
+ls -l "$ACCOUNT_CACHE" | grep -q '^-rw-------'
 [ -f "$BACKUP_DIR/backup-complete" ]
 
 # Simulate a power loss after the prior generation was renamed but before the
