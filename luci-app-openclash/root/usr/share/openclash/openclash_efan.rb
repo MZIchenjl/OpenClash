@@ -329,6 +329,20 @@ module OpenClashEfan
     end
   end
 
+  def service_proxy_groups(group_name, node_names)
+    auto_group_name = "#{group_name} Auto"
+    [
+      {"name" => group_name, "type" => "select", "proxies" => [auto_group_name] + node_names},
+      {
+        "name" => auto_group_name,
+        "type" => "url-test",
+        "url" => "http://www.gstatic.com/generate_204",
+        "interval" => 300,
+        "proxies" => node_names
+      }
+    ]
+  end
+
   def convert_config(app_data, service, udp: true)
     unless app_data.is_a?(Hash) && app_data["proxy"].is_a?(String) && app_data["servers"].is_a?(Array) && app_data["user"].is_a?(Hash)
       raise Error.new("invalid_config", "app response must contain proxy, servers, and user")
@@ -363,17 +377,14 @@ module OpenClashEfan
     service_name = service["service_name"].to_s.gsub(/[\r\n]/, " ").strip[0, 80]
     service_name = "Efan service #{service['id']}" if service_name.empty?
     group_name = "Efan - #{service_name}"
-    auto_group_name = "#{group_name} Auto"
     output = {
       "mixed-port" => (source["port"].to_i.between?(1, 65_535) ? source["port"].to_i : 7890),
       "allow-lan" => true,
       "mode" => "rule",
       "log-level" => "info",
+      "unified-delay" => true,
       "proxies" => proxies,
-      "proxy-groups" => [
-        {"name" => group_name, "type" => "select", "proxies" => [auto_group_name] + names},
-        {"name" => auto_group_name, "type" => "url-test", "url" => "https://www.gstatic.com/generate_204", "interval" => 300, "proxies" => names}
-      ],
+      "proxy-groups" => service_proxy_groups(group_name, names),
       "rules" => ["DOMAIN,#{api_base.host},DIRECT"] + domain_rules(source["direct_domain"], "DIRECT") +
         domain_rules(source["proxy_domain"], group_name) + ["MATCH,#{group_name}"]
     }
@@ -408,7 +419,6 @@ module OpenClashEfan
       service_name = service["service_name"].to_s.gsub(/[\r\n]/, " ").strip[0, 80]
       service_name = "Efan service" if service_name.empty?
       group_name = "Efan - #{service_name} (#{sanitize_service_id(service['id'])})"
-      auto_group_name = "#{group_name} Auto"
       node_names = []
       source["proxies"].each do |raw_proxy|
         next unless raw_proxy.is_a?(Hash) && !raw_proxy["name"].to_s.empty?
@@ -429,14 +439,7 @@ module OpenClashEfan
       next if node_names.empty?
 
       service_choices << group_name
-      service_groups << {"name" => group_name, "type" => "select", "proxies" => [auto_group_name] + node_names}
-      service_groups << {
-        "name" => auto_group_name,
-        "type" => "url-test",
-        "url" => "https://www.gstatic.com/generate_204",
-        "interval" => 300,
-        "proxies" => node_names
-      }
+      service_groups.concat(service_proxy_groups(group_name, node_names))
       dns = source["dns"]
       if dns.is_a?(Hash)
         nameservers.concat(Array(dns["nameserver"]))
@@ -450,6 +453,7 @@ module OpenClashEfan
       "allow-lan" => true,
       "mode" => "rule",
       "log-level" => "info",
+      "unified-delay" => true,
       "proxies" => proxies,
       "proxy-groups" => [
         {"name" => "Efan Services", "type" => "select", "proxies" => service_choices}

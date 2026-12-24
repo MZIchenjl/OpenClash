@@ -96,12 +96,14 @@ LuCI 使用同一响应中的 `user.created_at` 和 `user.expired_at` 显示服�
 - 输出节点 `type: x365`，协议细节见 `docs/x365-protocol.md`。
 - 临时 YAML 必须先通过当前 x365 版 Mihomo 的 `-t` 校验，才允许原子替换最后有效配置。
 - 单服务和汇总配置的首条规则均为 `DOMAIN,api.efanapp.com,DIRECT`。路由器自身代理开启时，API 请求沿用 OpenClash 的 DNS 和 Fake-IP 处理流程。
+- 单服务和汇总配置均启用 `unified-delay`。自动测速组每 300 秒访问一次 `http://www.gstatic.com/generate_204`，Mihomo 在第二次请求成功时以该次耗时计算延迟。
 
 ## 最终配置长什么样
 
 单服务文件是标准 Mihomo YAML，OpenClash 加载后可以像其他节点类型一样选择策略组和代理：
 
 ```yaml
+unified-delay: true
 proxies:
   - name: 香港01
     type: x365
@@ -124,7 +126,7 @@ proxy-groups:
     proxies: [Efan - 主服务 Auto, 香港01]
   - name: Efan - 主服务 Auto
     type: url-test
-    url: https://www.gstatic.com/generate_204
+    url: http://www.gstatic.com/generate_204
     interval: 300
     proxies: [香港01]
 
@@ -143,6 +145,7 @@ socks-port: 7891
 redir-port: 7892
 mixed-port: 7893
 tproxy-port: 7895
+unified-delay: true
 external-controller: 0.0.0.0:9090
 dns:
   listen: 0.0.0.0:7874
@@ -155,6 +158,8 @@ proxy-groups:
     type: select         # 再选 Auto 或具体节点
   - name: Efan - <service-id> Auto
     type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
 rules:
   - DOMAIN,api.efanapp.com,DIRECT
   - MATCH,Efan Services

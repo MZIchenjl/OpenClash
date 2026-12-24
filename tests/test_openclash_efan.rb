@@ -64,6 +64,8 @@ class OpenClashEfanTest < Minitest::Test
     assert_equal "/visible", proxy["path"]
     assert_equal TEST_PBK, proxy.dig("reality-opts", "public-key")
     assert_equal true, proxy["udp"]
+    assert_equal true, output["unified-delay"]
+    assert_equal "http://www.gstatic.com/generate_204", output.dig("proxy-groups", 1, "url")
     assert_equal ["https://1.1.1.1/dns-query"], output.dig("dns", "nameserver")
     assert_equal "DOMAIN,api.efanapp.com,DIRECT", output.fetch("rules").first
   end
@@ -117,6 +119,9 @@ class OpenClashEfanTest < Minitest::Test
     refute File.exist?(request)
 
     combined = YAML.safe_load(File.binread(OpenClashEfan.all_config_path("user@example.com")))
+    assert_equal true, combined["unified-delay"]
+    automatic = combined.fetch("proxy-groups").select { |group| group["type"] == "url-test" }
+    assert_equal ["http://www.gstatic.com/generate_204"] * 2, automatic.map { |group| group["url"] }
     assert_equal "Efan Services", combined.fetch("proxy-groups").first.fetch("name")
     assert_equal ["Efan - First (101)", "Efan - Second (202)"],
                  combined.fetch("proxy-groups").first.fetch("proxies")
