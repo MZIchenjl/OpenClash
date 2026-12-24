@@ -58,7 +58,8 @@ const script = fs.readFileSync(scriptPath, "utf8")
   .replace(/<%:([\s\S]*?)%>/g, "$1");
 
 class Element {
-  constructor() {
+  constructor(tagName) {
+    this.tagName = tagName;
     this.dataset = {};
     this.children = [];
     this.value = "";
@@ -90,7 +91,7 @@ let confirmed = false;
 const context = {
   document: {
     getElementById: id => elements[id],
-    createElement: () => new Element()
+    createElement: tag => new Element(tag)
   },
   setTimeout, clearTimeout, URLSearchParams, AbortController,
   ocConfirm: async () => confirmed,
@@ -107,12 +108,28 @@ async function respond(action, data, status = 200) {
   await new Promise(resolve => setImmediate(resolve));
 }
 
+const plan = {
+  created_at: 1734500000, expired_at: 1800000000, fetched_at: 1750000000,
+  total_bytes: 8 * 1024 ** 3, used_bytes: 32 * 1024 ** 2, remaining_bytes: 8 * 1024 ** 3 - 32 * 1024 ** 2
+};
 const loggedIn = {
   status: "ok", session_state: "logged_in", email: "remembered@example.test", fetch_state: "ready",
   ready_count: 1, all_config_exists: true, all_config: "/etc/openclash/config/efan-test-all.yaml",
   services: [{ id: 7, name: "Test service", account_status: "Active", status: "updated", nodes: 3,
-    config: "/etc/openclash/config/efan-test-7.yaml" }]
+    next_due_date: "2030-01-01T00:00:00Z", plan, config: "/etc/openclash/config/efan-test-7.yaml" }]
 };
+
+function textOf(element) {
+  return [element.textContent, ...element.children.map(textOf)].join(" ");
+}
+
+function findTag(element, tagName) {
+  if (element.tagName === tagName) return element;
+  for (const child of element.children) {
+    const match = findTag(child, tagName);
+    if (match) return match;
+  }
+}
 
 async function test() {
   vm.runInNewContext(script, context, { filename: scriptPath });
@@ -128,8 +145,21 @@ async function test() {
   await respond("status", loggedIn);
   assert.equal(field("account-email").textContent, loggedIn.email);
   assert(field("login").hidden && !field("actions").hidden);
-  assert.equal(body.children.length, 2);
+  assert.equal(body.children.length, 3);
   assert.equal(body.children[0].children[3].textContent, "efan-test-7.yaml");
+  const details = body.children[1];
+  assert.equal(details.children[0].colSpan, 4);
+  assert.match(textOf(details), /Service created .*2024/);
+  assert.match(textOf(details), /Expires .*2027/);
+  assert.match(textOf(details), /Remaining traffic +7.97 GiB/);
+  assert.match(textOf(details), /Total traffic 8 GiB/);
+  assert.match(textOf(details), /Used this cycle 32 MiB/);
+  assert.match(textOf(details), /Updated at .*2025/);
+  const bar = findTag(details, "progress");
+  assert(bar);
+  assert.equal(bar.max, plan.total_bytes);
+  assert.equal(bar.value, plan.remaining_bytes);
+  assert.doesNotMatch(textOf(body.children[2]), /traffic/);
 
   field("refresh-button").click();
   field("refresh-button").click();
@@ -138,11 +168,17 @@ async function test() {
   assert.equal(requests[0].options.body.get("email"), loggedIn.email);
   await respond("refresh", { status: "error", error: "network_error" });
   assert(!field("refresh-button").disabled && !field("actions").hidden);
-  assert.equal(body.children.length, 2);
+  assert.equal(body.children.length, 3);
+  assert.match(textOf(body.children[1]), /7.97 GiB/);
   field("refresh-button").click();
   await respond("refresh", { ...loggedIn, fetch_state: "partial", failed_count: 1,
-    services: [...loggedIn.services, { id: 8, name: "Other", status: "error", error: "http_503" }] });
-  assert.match(body.children[1].children[2].textContent, /503/);
+    services: [{ ...loggedIn.services[0], plan: { ...plan, remaining_bytes: 0, used_bytes: plan.total_bytes } },
+      { id: 8, name: "Other", status: "error", error: "http_503", next_due_date: "2031-06-01T12:00:00+08:00" }] });
+  assert.match(textOf(body.children[1]), /Remaining traffic +0 B/);
+  assert.match(body.children[2].children[2].textContent, /503/);
+  assert.match(textOf(body.children[3]), /Service created — Expires .*2031/);
+  assert.match(textOf(body.children[3]), /Refresh all services to see traffic usage/);
+  assert(!findTag(body.children[3], "progress"));
   field("refresh-button").click();
   await respond("refresh", { status: "error", session_state: "expired", error: "service_auth_invalid" });
   assert.equal(field("account-state").dataset.state, "expired");

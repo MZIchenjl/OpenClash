@@ -68,6 +68,10 @@ Accept: application/json
 - `servers[]`：节点显示和排序元数据。
 - `user`：该服务的用户参数对象。
 
+LuCI 使用同一响应中的 `user.created_at` 和 `user.expired_at` 显示服务创建时间和到期时间。两者均为 Unix 秒，按浏览器本地时区显示。续费后的本期起点在此响应中没有独立字段。旧缓存可从 `next_due_date` 读取到期时间。
+
+流量按服务分别计算，单位为字节。总量取 `transfer_enable`，已用取 `u + d`，剩余取 `max(transfer_enable - u - d, 0)`。缺少计数时相应数据展示为“—”。每次成功拉取后缓存这些数值和获取时间，拉取失败时继续显示上次的数据。
+
 ### 3. 解密 `proxy`
 
 对应 `protocolabs-comm/comm.DecryptConfigData` 的已确认算法：

@@ -90,7 +90,13 @@ class OpenClashEfanTest < Minitest::Test
         }
         OpenClashEfan::HttpResult.new(200, JSON.generate(data), 0)
       else
-        OpenClashEfan::HttpResult.new(200, JSON.generate(app), 0)
+        user = {
+          "created_at" => 1_734_500_000, "expired_at" => 1_800_000_000,
+          "transfer_enable" => 8_589_934_592, "u" => 100, "d" => 200,
+          "passwd" => "private-password", "subscribe_token" => "private-token", "uuid" => "private-uuid"
+        }
+        user["d"] = 400 if options[:token] == "service-token-b"
+        OpenClashEfan::HttpResult.new(200, JSON.generate(app.merge("user" => user)), 0)
       end
     end
 
@@ -119,9 +125,43 @@ class OpenClashEfanTest < Minitest::Test
     assert_equal "MATCH,Efan Services", combined.fetch("rules").last
 
     cache_text = File.binread(OpenClashEfan.account_path("user@example.com"))
+    plans = result["services"].map { |item| item.fetch("plan") }
+    assert_equal 1_734_500_000, plans.first["created_at"]
+    assert_equal 1_800_000_000, plans.first["expired_at"]
+    assert_equal 8_589_934_592, plans.first["total_bytes"]
+    assert_equal [300, 500], plans.map { |plan| plan["used_bytes"] }
+    assert_equal [8_589_934_292, 8_589_934_092], plans.map { |plan| plan["remaining_bytes"] }
+    assert_equal result.dig("services", 0, "updated_at"), plans.first.fetch("fetched_at")
+    status = OpenClashEfan.status("")
+    assert_equal plans, status["services"].map { |item| item["plan"] }
+    refute_includes cache_text, "private-"
+    refute_match(/private-|service-token-/, JSON.generate([result, status]))
     assert_includes cache_text, "service-token-a"
     refute_includes cache_text, "not-persisted"
     assert_equal 0o600, File.stat(OpenClashEfan.account_path("user@example.com")).mode & 0o777
+  end
+
+  def test_plan_preserves_zero_and_distinguishes_missing_counters_from_overage
+    counters = {"transfer_enable" => 256, "u" => 0, "d" => 0}
+    unused = OpenClashEfan.plan_snapshot(counters)
+    assert_equal 0, unused["used_bytes"]
+    assert_equal 256, unused["remaining_bytes"]
+    assert_equal 0, OpenClashEfan.plan_snapshot(counters.merge("u" => 270))["remaining_bytes"]
+    incomplete = OpenClashEfan.plan_snapshot(counters.merge("d" => nil, "created_at" => -1))
+    assert_nil incomplete["created_at"]
+    assert_equal 256, incomplete["total_bytes"]
+    assert_nil incomplete["used_bytes"]
+    assert_nil incomplete["remaining_bytes"]
+    invalid = OpenClashEfan.plan_snapshot(counters.merge("transfer_enable" => "unknown"))
+    assert_nil invalid["total_bytes"]
+    assert_nil invalid["remaining_bytes"]
+  end
+
+  def test_legacy_service_keeps_its_due_date_until_refresh
+    write_cache
+    item = OpenClashEfan.status("").fetch("services").first
+    assert_equal "2030-01-01T00:00:00Z", item["next_due_date"]
+    assert_nil item["plan"]
   end
 
   def test_deleted_config_is_not_shown_as_ready
@@ -181,11 +221,13 @@ class OpenClashEfanTest < Minitest::Test
     write_cache_for(email, [service(1, "One", "token-1"), service(2, "Two", "token-2")])
     servers = [{"id" => 1, "name" => "Visible", "show" => 1}]
     data = fixture_app_data(servers, {"Visible" => [fixture_uri("original")]})
+    data["user"] = {"transfer_enable" => 2_000, "u" => 123, "d" => 456}
     stub_http_request { OpenClashEfan::HttpResult.new(200, JSON.generate(data), 0) }
-    OpenClashEfan.refresh(email)
+    previous = OpenClashEfan.refresh(email).dig("services", 1, "plan")
     saved = File.binread(OpenClashEfan.config_path(email, 2))
 
     data = fixture_app_data(servers, {"Visible" => [fixture_uri("new")]})
+    data["user"] = {"transfer_enable" => 2_000, "u" => 456, "d" => 789}
     stub_http_request do |_method, _path, options|
       if options[:token] == "token-1"
         OpenClashEfan::HttpResult.new(200, JSON.generate(data), 0)
@@ -195,6 +237,10 @@ class OpenClashEfanTest < Minitest::Test
     end
     result = OpenClashEfan.refresh(email)
     assert_equal "partial", result["fetch_state"]
+    assert_equal 755, result.dig("services", 0, "plan", "remaining_bytes")
+    assert_equal 1_421, previous["remaining_bytes"]
+    assert_equal previous, result.dig("services", 1, "plan")
+    assert_equal previous, OpenClashEfan.status(email).dig("services", 1, "plan")
     assert_equal "network_error", result.dig("services", 1, "error")
     assert_equal 1, result.dig("services", 1, "nodes")
     assert_equal saved, File.binread(OpenClashEfan.config_path(email, 2))

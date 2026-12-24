@@ -474,13 +474,37 @@ module OpenClashEfan
     path
   end
 
+  def plan_snapshot(user)
+    # The service user also contains credentials. Keep only numeric plan data.
+    fields = user.slice("created_at", "expired_at", "transfer_enable", "u", "d").select do |_, value|
+      value.is_a?(Integer) && value >= 0
+    end
+    total, upload, download = fields.values_at("transfer_enable", "u", "d")
+    used = upload + download if upload && download
+    remaining = [total - used, 0].max if total && used
+    {
+      "created_at" => fields["created_at"],
+      "expired_at" => fields["expired_at"],
+      "total_bytes" => total,
+      "used_bytes" => used,
+      "remaining_bytes" => remaining,
+      "fetched_at" => now
+    }.compact
+  end
+
   def service_info(email, service)
     path = config_path(email, service["id"])
     exists = File.file?(path)
+    plan = service["plan"]
+    if plan.is_a?(Hash)
+      public_plan = plan.slice("created_at", "expired_at", "total_bytes", "used_bytes", "remaining_bytes", "fetched_at")
+    end
     {
       "id" => service["id"],
       "name" => service["service_name"],
       "account_status" => service["status"],
+      "next_due_date" => service["next_due_date"],
+      "plan" => public_plan,
       "nodes" => exists ? service["last_node_count"] : nil,
       "config" => path,
       "config_exists" => exists
@@ -493,12 +517,14 @@ module OpenClashEfan
       return service_info(email, service).merge("status" => "auth_invalid", "http_status" => result.status)
     end
 
-    yaml = convert_config(parse_json_response(result), service, udp: udp)
+    data = parse_json_response(result)
+    yaml = convert_config(data, service, udp: udp)
     write_config(config_path(email, service["id"]), yaml)
+    service["plan"] = plan_snapshot(data.fetch("user"))
     service_info(email, service).merge(
       "status" => "updated",
       "nodes" => safe_yaml_load(yaml)["proxies"].length,
-      "updated_at" => now
+      "updated_at" => service["plan"]["fetched_at"]
     )
   rescue Error => e
     service_info(email, service).merge("status" => "error", "error" => e.code, "message" => e.message)

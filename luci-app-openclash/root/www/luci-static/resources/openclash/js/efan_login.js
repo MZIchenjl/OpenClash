@@ -88,15 +88,78 @@
         retry.hidden = status !== 'error';
     }
 
+    const dateTime = new Intl.DateTimeFormat(undefined, {
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+    });
+
+    function formatTime(value) {
+        // The service API uses Unix seconds. Older caches only have an ISO due date.
+        const date = new Date(typeof value === 'number' ? value * 1000 : value);
+        return date.getTime() > 0 ? dateTime.format(date) : '—';
+    }
+
+    function formatTraffic(bytes) {
+        if (!Number.isFinite(bytes) || bytes < 0) return '—';
+        const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+        let index = 0;
+        while (bytes >= 1024 && index < units.length - 1) {
+            bytes /= 1024;
+            index++;
+        }
+        return Number(bytes.toFixed(2)) + ' ' + units[index];
+    }
+
+    function append(parent, tag, text = '') {
+        const el = document.createElement(tag);
+        el.textContent = text;
+        parent.appendChild(el);
+        return el;
+    }
+
+    function addPlan(body, service) {
+        const plan = service.plan || {};
+        const row = body.insertRow();
+        row.className = 'efan-plan-row';
+        const cell = row.insertCell();
+        cell.colSpan = 4;
+        const details = append(cell, 'div');
+        details.className = 'efan-plan';
+        const dates = append(details, 'div');
+        dates.className = 'efan-dates';
+        append(dates, 'span', '<%:Service created%>');
+        append(dates, 'span', formatTime(plan.created_at));
+        append(dates, 'span', '<%:Expires%>');
+        append(dates, 'span', formatTime(plan.expired_at ?? service.next_due_date));
+
+        const traffic = append(details, 'div');
+        traffic.className = 'efan-traffic';
+        if (!service.plan) {
+            append(traffic, 'small', '<%:Refresh all services to see traffic usage.%>');
+            return;
+        }
+        const quota = append(traffic, 'div');
+        const remaining = append(quota, 'span', '<%:Remaining traffic%> ');
+        append(remaining, 'strong', formatTraffic(plan.remaining_bytes));
+        append(quota, 'span', '<%:Total traffic%> ' + formatTraffic(plan.total_bytes));
+        if (plan.total_bytes > 0 && Number.isFinite(plan.remaining_bytes)) {
+            const bar = append(traffic, 'progress');
+            bar.max = plan.total_bytes;
+            bar.value = plan.remaining_bytes;
+            bar.setAttribute('aria-label', '<%:Remaining traffic%>');
+        }
+        const summary = append(traffic, 'small');
+        append(summary, 'span', '<%:Used this cycle%> ' + formatTraffic(plan.used_bytes));
+        append(summary, 'span', '<%:Updated at%> ' + formatTime(plan.fetched_at));
+    }
+
     function addRow(body, service) {
         const row = body.insertRow();
         const name = row.insertCell();
         name.textContent = service.name || '#' + service.id;
         if (service.id != null) {
-            const details = document.createElement('small');
             const label = String(service.account_status || '');
-            details.textContent = ['#' + service.id, serviceStates[label.toLowerCase()] || label].filter(Boolean).join(' · ');
-            name.appendChild(details);
+            append(name, 'small', ['#' + service.id, serviceStates[label.toLowerCase()] || label].filter(Boolean).join(' · '));
         }
         const count = row.insertCell();
         count.textContent = service.nodes == null ? '—' : service.nodes + ' <%:nodes%>';
@@ -120,7 +183,10 @@
         const parts = [services.length + ' <%:services%>', (result.ready_count || 0) + ' <%:ready%>'];
         if (result.failed_count) parts.push(result.failed_count + ' <%:failed%>');
         field('account-summary').textContent = parts.join(' · ');
-        services.forEach(service => addRow(body, service));
+        services.forEach(service => {
+            addRow(body, service);
+            addPlan(body, service);
+        });
         if (result.all_config_exists) {
             addRow(body, {
                 name: '<%:Combined configuration%>', config: result.all_config,

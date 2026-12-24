@@ -4112,6 +4112,24 @@ msgstr "更新全部服务"
 msgid "Service Name"
 msgstr "服务名称"
 
+msgid "Service created"
+msgstr "服务创建时间"
+
+msgid "Expires"
+msgstr "到期时间"
+
+msgid "Remaining traffic"
+msgstr "剩余流量"
+
+msgid "Total traffic"
+msgstr "总流量"
+
+msgid "Used this cycle"
+msgstr "本期已用"
+
+msgid "Refresh all services to see traffic usage."
+msgstr "点击“更新全部服务”查看套餐流量。"
+
 msgid "Fetch Status"
 msgstr "拉取状态"
 
