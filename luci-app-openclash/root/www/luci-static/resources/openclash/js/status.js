@@ -162,9 +162,12 @@ var ocLang = window.ocLang || '';
         cache_ttl: 5000,
         pending_requests: new Map(),
 
-        cachedXHR: function(url, params, callback, force) {
-            if (!ApiCredentialManager.isValid()) {
-                this.deliverBlockedCallbacks([callback]);
+        cachedXHR: function(url, params, callback, force, options) {
+            var allowInvalid = !!(options && options.ocAllowInvalid);
+            if (!allowInvalid && !ApiCredentialManager.isValid()) {
+                setTimeout(function() {
+                    StateManager.deliverBlockedCallbacks([callback]);
+                }, 0);
                 return;
             }
 
@@ -181,7 +184,7 @@ var ocLang = window.ocLang || '';
 
             if (!force && cacheExists && !isCacheStale) {
                 setTimeout(function() {
-                    if (!ApiCredentialManager.isValid()) {
+                    if (!allowInvalid && !ApiCredentialManager.isValid()) {
                         StateManager.deliverBlockedCallbacks([callback]);
                         return;
                     }
@@ -192,7 +195,7 @@ var ocLang = window.ocLang || '';
 
             if (!force && cacheExists && isCacheStale) {
                 setTimeout(function() {
-                    if (!ApiCredentialManager.isValid()) {
+                    if (!allowInvalid && !ApiCredentialManager.isValid()) {
                         StateManager.deliverBlockedCallbacks([callback]);
                         return;
                     }
@@ -204,11 +207,10 @@ var ocLang = window.ocLang || '';
 
             this.pending_requests.set(cacheKey, [callback]);
             var self = this;
-
-            XHR.get(url, params, function(x, data) {
+            var onResponse = function(x, data) {
                 var callbacks = self.pending_requests.get(cacheKey) || [];
                 self.pending_requests.delete(cacheKey);
-                if (!ApiCredentialManager.isValid()) {
+                if (!allowInvalid && !ApiCredentialManager.isValid()) {
                     self.deliverBlockedCallbacks(callbacks);
                     return;
                 }
@@ -225,7 +227,9 @@ var ocLang = window.ocLang || '';
                         console.warn('StateManager: XHR callback error for ' + cacheKey, e);
                     }
                 });
-            });
+            };
+            if (options) ApiCredentialManager.get(url, params, onResponse, options);
+            else XHR.get(url, params, onResponse);
         },
 
         deliverBlockedCallbacks: function(callbacks) {
@@ -253,12 +257,12 @@ var ocLang = window.ocLang || '';
             }
         },
 
-        cachedXHRGet: function(url, callback, force) {
-            this.cachedXHR(url, null, callback, force);
+        cachedXHRGet: function(url, callback, force, options) {
+            this.cachedXHR(url, null, callback, force, options);
         },
 
-        cachedXHRGetWithParams: function(url, params, callback, force) {
-            this.cachedXHR(url, params, callback, force);
+        cachedXHRGetWithParams: function(url, params, callback, force, options) {
+            this.cachedXHR(url, params, callback, force, options);
         },
 
         clearAllCache: function() {
@@ -578,7 +582,7 @@ var ocLang = window.ocLang || '';
                     clearInterval(this.retryGetConfigList);
                     this.retryGetConfigList = null;
                 }
-                return;
+                if (this.configList.length > 0) return;
             }
             if (this.configList.length === 0) {
                 this.updateSelectOptions([{value: '', text: '<%:Collecting data...%>', disabled: true}]);
@@ -610,7 +614,7 @@ var ocLang = window.ocLang || '';
                 } else {
                     ConfigFileManager.handleConfigListError();
                 }
-            }, !!force);
+            }, !!force, { ocAllowInvalid: true, ocPriority: 1 });
         },
 
         normalizeConfigEntry: function(entry) {
@@ -1306,14 +1310,10 @@ var ocLang = window.ocLang || '';
             }
         },
 
-        getSubscriptionInfo: function() {
+        getSubscriptionInfo: function(force) {
             if (this.retryTimer) {
                 clearTimeout(this.retryTimer);
                 this.retryTimer = null;
-            }
-            if (!ApiCredentialManager.isValid()) {
-                this.restoreLoadingSnapshot();
-                return;
             }
             if (ConfigFileManager.configList.length === 0) {
                 return;
@@ -1327,13 +1327,14 @@ var ocLang = window.ocLang || '';
 
             var file = requestConfigFile.split('/').pop();
             var cachedData = localStorage.getItem('oc_sub_info_by_file_' + file);
+            var parsedData = null;
             var shouldFetchNew = true;
 
             if (cachedData) {
                 try {
-                    var parsedData = JSON.parse(cachedData);
+                    parsedData = JSON.parse(cachedData);
 
-                    if (parsedData.providers) {
+                    if (parsedData && parsedData.providers) {
                         if (parsedData.providers.length > 0) {
                             if (this.currentConfigFile === requestConfigFile) {
                                 this.displaySubscriptionInfo(parsedData);
@@ -1345,7 +1346,7 @@ var ocLang = window.ocLang || '';
                         }
                     }
 
-                    if (parsedData.get_time) {
+                    if (parsedData && parsedData.get_time && !force) {
                         var currentTime = Math.floor(Date.now() / 1000);
                         var cacheTime = parseInt(parsedData.get_time);
                         var timeDiff = currentTime - cacheTime;
@@ -1356,12 +1357,18 @@ var ocLang = window.ocLang || '';
                         }
                     }
                 } catch (e) {
+                    parsedData = null;
                     shouldFetchNew = true;
                 }
             }
 
+            if (!ApiCredentialManager.isValid()) {
+                this.restoreLoadingSnapshot();
+                return;
+            }
+
             if (shouldFetchNew) {
-                if (!cachedData) {
+                if (force || !cachedData) {
                     this.showLoading();
                 }
 
@@ -1387,7 +1394,9 @@ var ocLang = window.ocLang || '';
 
                         if (!needsErrorHandling) {
                             SubscriptionManager.retryCount = 0;
-                            (window.requestIdleCallback || function(cb) { setTimeout(cb, 1); })(function() { localStorage.setItem('oc_sub_info_by_file_' + file, JSON.stringify(status)); });
+                            (window.requestIdleCallback || function(cb) { setTimeout(cb, 1); })(function() {
+                                try { localStorage.setItem('oc_sub_info_by_file_' + file, JSON.stringify(status)); } catch (e) {}
+                            });
                             SubscriptionManager.displaySubscriptionInfo(status);
                         }
                     } else {
@@ -1398,7 +1407,7 @@ var ocLang = window.ocLang || '';
                     if (needsErrorHandling) {
                         SubscriptionManager.handleError(status, skipRetry);
                     }
-                }, true);
+                }, true, { ocPriority: force ? 1 : 3 });
             }
         },
 
@@ -1409,6 +1418,14 @@ var ocLang = window.ocLang || '';
             this.loadingSnapshot = null;
             this.lastRenderedData = (data && data.providers && data.providers.length > 0) ? data : null;
             this.renderedConfigFile = this.currentConfigFile;
+            if (this.lastRenderedData) {
+                var cachedFile = (this.renderedConfigFile || '').split('/').pop();
+                if (cachedFile) {
+                    try {
+                        localStorage.setItem('oc_sub_info_by_file_' + cachedFile, JSON.stringify(this.lastRenderedData));
+                    } catch (e) {}
+                }
+            }
 
             var container = document.getElementById('subscription-info-display');
             var progressSection = document.getElementById('subscription-progress-section');
@@ -1719,7 +1736,9 @@ var ocLang = window.ocLang || '';
                 if (this.currentConfigFile) {
                     var errFilename = (this.currentConfigFile || '').split('/').pop();
                     if (errFilename) {
-                        (window.requestIdleCallback || function(cb) { setTimeout(cb, 1); })(function() { localStorage.setItem('oc_sub_info_by_file_' + errFilename, JSON.stringify(fail_info)); });
+                        (window.requestIdleCallback || function(cb) { setTimeout(cb, 1); })(function() {
+                            try { localStorage.setItem('oc_sub_info_by_file_' + errFilename, JSON.stringify(fail_info)); } catch (e) {}
+                        });
                     }
                 }
                 if (!fail_info.providers || fail_info.providers.length === 0) {
@@ -1734,7 +1753,7 @@ var ocLang = window.ocLang || '';
                 this.retryTimer = setTimeout(function() {
                     SubscriptionManager.retryTimer = null;
                     if (SubscriptionManager.currentConfigFile === targetConfig) {
-                        SubscriptionManager.getSubscriptionInfo();
+                        SubscriptionManager.getSubscriptionInfo(true);
                     }
                 }, 5000);
             }
@@ -1915,7 +1934,7 @@ var ocLang = window.ocLang || '';
                 } else {
                     self.render(null);
                 }
-            }, !!force);
+            }, !!force, { ocPriority: force ? 1 : 3 });
         },
 
         getTypeClass: function(type) {
@@ -2429,7 +2448,7 @@ var ocLang = window.ocLang || '';
                         self.poll();
                     }, self.pollInterval);
                 }
-            }, true);
+            }, true, { ocPriority: 3 });
         },
 
         handleError: function() {
@@ -6508,8 +6527,7 @@ var ocLang = window.ocLang || '';
         SubscriptionManager.currentConfigFile = currentConfig;
         SubscriptionManager.retryCount = 0;
 
-        localStorage.removeItem('oc_sub_info_by_file_' + currentConfig.split('/').pop());
-        SubscriptionManager.getSubscriptionInfo();
+        SubscriptionManager.getSubscriptionInfo(true);
         OverwriteSubscribeManager.load(true);
         return false;
     }
