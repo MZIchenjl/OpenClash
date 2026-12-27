@@ -947,26 +947,18 @@ function sub_info_get()
 
 	local token = fs.uci_get_config("config", "oix_token")
 	if managed and (not token or token == "") then
+		HTTP.status(401, "Unauthorized")
 		HTTP.prepare_content("application/json")
-		HTTP.write_json({
-			providers = {},
-			get_time = os.time(),
-			code = "auth",
-			error = luci.i18n.translate("Sign-in token is invalid or expired, please sign in again")
-		})
+		HTTP.write_json({status = "error", message = luci.i18n.translate("Sign-in token is invalid or expired, please sign in again")})
 		return
 	end
 
 	if managed and token and not is_start() then
 		local reply = fs.oix_current_config({token = token})
 		if reply and reply.code == "auth" then
+			HTTP.status(401, "Unauthorized")
 			HTTP.prepare_content("application/json")
-			HTTP.write_json({
-				providers = {},
-				get_time = os.time(),
-				code = "auth",
-				error = luci.i18n.translate(reply.error or "Sign-in token is invalid or expired, please sign in again")
-			})
+			HTTP.write_json({status = "error", message = luci.i18n.translate(reply.error or "Sign-in token is invalid or expired, please sign in again")})
 			return
 		end
 		url_result = {type = "single"}
@@ -2946,199 +2938,6 @@ function action_myip_check()
 	stream_line(json.stringify({ complete = true }))
 end
 
-function latency_test(addr, on_result)
-	local result = { success = false, response_time = 0, error = "" }
-
-	if not addr then
-		result.error = "Missing domain parameter"
-		return result
-	end
-
-	if addr:match("^https?://") then
-		addr = addr:gsub("^https?://([^/]+)/?.*$", "%1")
-	end
-
-	local urls = {}
-	table.insert(urls, "https://" .. addr .. "/favicon.ico")
-	table.insert(urls, "https://" .. addr)
-
-	local queries = {}
-	for _, test_url in ipairs(urls) do
-		local fdi, fdo = nixio.pipe()
-		if fdi and fdo then
-			local cmd = string.format(
-				'curl -sI -m 10 --connect-timeout 3 -w "%%{http_code},%%{time_total},%%{time_connect},%%{time_appconnect}" %s -o /dev/null 2>/dev/null',
-				UTIL.shellquote(test_url)
-			)
-			local pid = nixio.fork()
-			if pid > 0 then
-				fdo:close()
-				table.insert(queries, { pid = pid, fdi = fdi, data = "" })
-			elseif pid == 0 then
-				nixio.dup(fdo, nixio.stdout)
-				fdi:close()
-				fdo:close()
-				nixio.exec("/bin/sh", "-c", cmd)
-			else
-				if fdi then fdi:close() end
-				if fdo then fdo:close() end
-			end
-		end
-	end
-
-	local function parse_output(data)
-		if not data or data == "" then
-			return nil, "No response"
-		end
-		local http_code, time_total, time_connect, time_appconnect =
-			data:match("(%d+),([%d%.]+),([%d%.]+),([%d%.]+)")
-		if not http_code then
-			http_code, time_total, time_appconnect = data:match("(%d+),([%d%.]+),([%d%.]+)")
-		end
-		if http_code and tonumber(http_code) then
-			local code = tonumber(http_code)
-			local rt = 0
-			if time_appconnect and tonumber(time_appconnect) > 0 then
-				rt = math.floor(tonumber(time_appconnect) * 1000)
-			elseif time_connect and tonumber(time_connect) > 0 then
-				rt = math.floor(tonumber(time_connect) * 1000)
-			else
-				rt = math.floor((tonumber(time_total) or 0) * 1000)
-			end
-			if (code >= 200 and code < 400) or code == 403 or code == 404 then
-				return rt, nil
-			else
-				return rt, "HTTP " .. code
-			end
-		end
-		return nil, "Invalid response"
-	end
-
-	local completed = {}
-	local delay = 50000000
-	local max_iter = 140
-	local iter = 0
-	local first_success = nil
-	local last_failure = { response_time = 0, error = "No response" }
-
-	while iter < max_iter do
-		iter = iter + 1
-		for i, q in ipairs(queries) do
-			if not completed[i] then
-				local ok_r, buf = pcall(try_read, q.fdi, 4096)
-				if ok_r and buf then q.data = q.data .. buf end
-				local ok_w, wpid = pcall(nixio.waitpid, q.pid, "nohang")
-				if ok_w and wpid then
-					while true do
-						local ok_b, b = pcall(try_read, q.fdi, 4096)
-						if not ok_b or not b then break end
-						q.data = q.data .. b
-					end
-					pcall(q.fdi.close, q.fdi)
-					completed[i] = true
-					local rt, err = parse_output(q.data)
-					if rt and not err then
-						if not first_success then
-							first_success = rt
-						end
-					else
-						last_failure.response_time = rt or 0
-						last_failure.error = err or "No response"
-					end
-				else
-					local ok_k, alive = pcall(nixio.kill, q.pid, 0)
-					if not (ok_k and alive) then
-						while true do
-							local ok_b, b = pcall(try_read, q.fdi, 4096)
-							if not ok_b or not b then break end
-							q.data = q.data .. b
-						end
-						pcall(q.fdi.close, q.fdi)
-						completed[i] = true
-						local rt, err = parse_output(q.data)
-						if rt and not err then
-							if not first_success then
-								first_success = rt
-							end
-						else
-							last_failure.response_time = rt or 0
-							last_failure.error = err or "No response"
-						end
-					end
-				end
-			end
-		end
-
-		if first_success then
-			for i, q in ipairs(queries) do
-				if not completed[i] then
-					pcall(nixio.kill, q.pid, nixio.const.SIGTERM)
-					local reaped = false
-					for _ = 1, 20 do
-						local ok_w, wpid = pcall(nixio.waitpid, q.pid, "nohang")
-						if ok_w and wpid then reaped = true break end
-						local ok_k, alive = pcall(nixio.kill, q.pid, 0)
-						if not (ok_k and alive) then
-							pcall(nixio.waitpid, q.pid, 0)
-							reaped = true
-							break
-						end
-						nixio.nanosleep(0, 50000000)
-					end
-					if not reaped then
-						pcall(nixio.kill, q.pid, nixio.const.SIGKILL)
-						pcall(nixio.waitpid, q.pid, 0)
-					end
-					pcall(q.fdi.close, q.fdi)
-				end
-			end
-			result.success = true
-			result.response_time = first_success
-			result.error = ""
-			if on_result then on_result(result) end
-			return result
-		end
-
-		local remaining = 0
-		for i, _ in ipairs(queries) do
-			if not completed[i] then remaining = remaining + 1 end
-		end
-		if remaining == 0 then break end
-
-		nixio.nanosleep(0, delay)
-		delay = math.min(delay * 2, 200000000)
-	end
-
-	for i, q in ipairs(queries) do
-		if not completed[i] then
-			pcall(nixio.kill, q.pid, nixio.const.SIGTERM)
-			local reaped = false
-			for _ = 1, 20 do
-				local ok_w, wpid = pcall(nixio.waitpid, q.pid, "nohang")
-				if ok_w and wpid then reaped = true break end
-				local ok_k, alive = pcall(nixio.kill, q.pid, 0)
-				if not (ok_k and alive) then
-					pcall(nixio.waitpid, q.pid, 0)
-					reaped = true
-					break
-				end
-				nixio.nanosleep(0, 50000000)
-			end
-			if not reaped then
-				pcall(nixio.kill, q.pid, nixio.const.SIGKILL)
-				pcall(nixio.waitpid, q.pid, 0)
-			end
-			pcall(q.fdi.close, q.fdi)
-		end
-	end
-
-	result.success = false
-	result.response_time = last_failure.response_time
-	result.error = last_failure.error
-	if on_result then on_result(result) end
-	return result
-end
-
 local unlock_service_keys = { "prime_video", "bahamut", "bilibili", "claude", "dazn", "discovery", "disney", "gemini", "google", "hbo_max", "netflix", "openai", "paramount", "spotify", "steam", "tvb", "ytb" }
 local unlock_service_labels = {
 	prime_video = "Amazon Prime Video",
@@ -3343,18 +3142,36 @@ function action_unlock_services()
 	HTTP.write_json({ services = list, enable = enable, auto_ready = enable and self_proxy == "1" })
 end
 
+-- Streams one NDJSON line per domain. At most two domains are probed at once and
+-- each domain runs one curl at a time, falling back from /favicon.ico to / only
+-- after an HTTP status failure. OpenWrt's default curl build has no CA path
+-- support and ca-bundle ships only the combined PEM, so each curl process parses
+-- the whole CA list; with OpenSSL 3 that parsing dominates startup, and bounding
+-- concurrent curls keeps CPU contention from inflating every probe's latency.
+-- A domain can spend up to 20s on its two sequential probes, so the poll budget
+-- scales with the number of two-domain waves (120 iterations ~= 23.5s per wave),
+-- capped at 250 iterations (~49.5s) to stay inside LuCI's 60s script timeout.
 function action_website_check()
 	local domains_raw = HTTP.formvalue("domains")
 	local domain = HTTP.formvalue("domain")
 
 	local domain_list = {}
+	local seen = {}
+	local function add_domain(raw)
+		local d = (raw or ""):match("^%s*(.-)%s*$")
+		if not d or d == "" then return end
+		d = d:gsub("^[Hh][Tt][Tt][Pp][Ss]?://", ""):gsub("/+$", "")
+		if d == "" or seen[d] then return end
+		seen[d] = true
+		domain_list[#domain_list + 1] = d
+	end
+
 	if domains_raw and domains_raw ~= "" then
 		for d in domains_raw:gmatch("[^,]+") do
-			d = d:gsub("^%s+", ""):gsub("%s+$", "")
-			if d ~= "" then domain_list[#domain_list + 1] = d end
+			add_domain(d)
 		end
 	elseif domain and domain ~= "" then
-		domain_list[#domain_list + 1] = domain
+		add_domain(domain)
 	end
 
 	if #domain_list == 0 then
@@ -3369,75 +3186,10 @@ function action_website_check()
 
 	HTTP.prepare_content("text/plain; charset=utf-8")
 
-	if #domain_list == 1 then
-		latency_test(domain_list[1], function(r)
-			stream_line(json.stringify(r))
-		end)
-		return
-	end
-
 	local MAX_CONCURRENT_DOMAINS = 2
-	local pending_domains = {}
-	for _, d in ipairs(domain_list) do
-		table.insert(pending_domains, d)
-	end
-
-	local function launch_domain(d)
-		local urls = {
-			"https://" .. d .. "/favicon.ico",
-			"https://" .. d
-		}
-		local sub_queries = {}
-		for _, test_url in ipairs(urls) do
-			local fdi, fdo = nixio.pipe()
-			if fdi and fdo then
-				local cmd = string.format(
-					'curl -sI -m 10 --connect-timeout 3 -w "%%{http_code},%%{time_total},%%{time_connect},%%{time_appconnect}" %s -o /dev/null 2>/dev/null',
-					UTIL.shellquote(test_url)
-				)
-				local pid = nixio.fork()
-				if pid > 0 then
-					fdo:close()
-					sub_queries[#sub_queries + 1] = { pid = pid, fdi = fdi, data = "", done = false }
-				elseif pid == 0 then
-					nixio.dup(fdo, nixio.stdout)
-					fdi:close()
-					fdo:close()
-					nixio.exec("/bin/sh", "-c", cmd)
-				else
-					if fdi then fdi:close() end
-					if fdo then fdo:close() end
-				end
-			end
-		end
-		return sub_queries
-	end
-
-	local function kill_domain_queries(sub_queries)
-		for _, sq in ipairs(sub_queries) do
-			if not sq.done then
-				pcall(nixio.kill, sq.pid, nixio.const.SIGTERM)
-				local reaped = false
-				for _ = 1, 20 do
-					local ok_w, wpid = pcall(nixio.waitpid, sq.pid, "nohang")
-					if ok_w and wpid then reaped = true break end
-					local ok_k, alive = pcall(nixio.kill, sq.pid, 0)
-					if not (ok_k and alive) then
-						pcall(nixio.waitpid, sq.pid, 0)
-						reaped = true
-						break
-					end
-					nixio.nanosleep(0, 50000000)
-				end
-				if not reaped then
-					pcall(nixio.kill, sq.pid, nixio.const.SIGKILL)
-					pcall(nixio.waitpid, sq.pid, 0)
-				end
-				pcall(sq.fdi.close, sq.fdi)
-				sq.done = true
-			end
-		end
-	end
+	local waves = math.ceil(#domain_list / MAX_CONCURRENT_DOMAINS)
+	local max_iter = math.min(250, waves * 120)
+	local paths = { "/favicon.ico", "" }
 
 	local function parse_latency(data)
 		if not data or data == "" then return nil, "No response" end
@@ -3457,15 +3209,42 @@ function action_website_check()
 				rt = math.floor((tonumber(time_total) or 0) * 1000)
 			end
 			if (code >= 200 and code < 400) or code == 403 or code == 404 then
-				return rt, nil
-			else
-				return rt, "HTTP " .. code
+				return rt, nil, code
 			end
+			return rt, "HTTP " .. code, code
 		end
 		return nil, "Invalid response"
 	end
 
-	local function check_sub_query(sq)
+	local function start_query(d, path)
+		local test_url = "https://" .. d .. path
+		local fdi, fdo = nixio.pipe()
+		if not (fdi and fdo) then
+			if fdi then fdi:close() end
+			if fdo then fdo:close() end
+			return nil
+		end
+		local cmd = string.format(
+			'exec curl -sI -m 10 --connect-timeout 3 -w "%%{http_code},%%{time_total},%%{time_connect},%%{time_appconnect}" %s -o /dev/null 2>/dev/null',
+			UTIL.shellquote(test_url)
+		)
+		local pid = nixio.fork()
+		if pid and pid > 0 then
+			fdo:close()
+			return { pid = pid, fdi = fdi, data = "", done = false }
+		elseif pid == 0 then
+			nixio.dup(fdo, nixio.stdout)
+			fdi:close()
+			fdo:close()
+			nixio.exec("/bin/sh", "-c", cmd)
+			os.exit(127)
+		end
+		if fdi then fdi:close() end
+		if fdo then fdo:close() end
+		return nil
+	end
+
+	local function check_query(sq)
 		local ok_r, buf = pcall(try_read, sq.fdi, 4096)
 		if ok_r and buf then sq.data = sq.data .. buf end
 		local ok_w, wpid = pcall(nixio.waitpid, sq.pid, "nohang")
@@ -3478,105 +3257,113 @@ function action_website_check()
 			pcall(sq.fdi.close, sq.fdi)
 			sq.done = true
 			return parse_latency(sq.data)
-		else
+		end
+		local ok_k, alive = pcall(nixio.kill, sq.pid, 0)
+		if not (ok_k and alive) then
+			pcall(nixio.waitpid, sq.pid, 0)
+			while true do
+				local ok_b, b = pcall(try_read, sq.fdi, 4096)
+				if not ok_b or not b then break end
+				sq.data = sq.data .. b
+			end
+			pcall(sq.fdi.close, sq.fdi)
+			sq.done = true
+			return parse_latency(sq.data)
+		end
+		return nil, nil
+	end
+
+	local function stop_query(sq)
+		if not sq or sq.done then
+			return
+		end
+		pcall(nixio.kill, sq.pid, nixio.const.SIGTERM)
+		local reaped = false
+		for _ = 1, 20 do
+			local ok_w, wpid = pcall(nixio.waitpid, sq.pid, "nohang")
+			if ok_w and wpid then reaped = true break end
 			local ok_k, alive = pcall(nixio.kill, sq.pid, 0)
 			if not (ok_k and alive) then
-				while true do
-					local ok_b, b = pcall(try_read, sq.fdi, 4096)
-					if not ok_b or not b then break end
-					sq.data = sq.data .. b
-				end
-				pcall(sq.fdi.close, sq.fdi)
-				sq.done = true
-				return parse_latency(sq.data)
+				pcall(nixio.waitpid, sq.pid, 0)
+				reaped = true
+				break
+			end
+			nixio.nanosleep(0, 50000000)
+		end
+		if not reaped then
+			pcall(nixio.kill, sq.pid, nixio.const.SIGKILL)
+			pcall(nixio.waitpid, sq.pid, 0)
+		end
+		pcall(sq.fdi.close, sq.fdi)
+		sq.done = true
+	end
+
+	local function advance_slot(slot)
+		while slot.path_index < #paths do
+			slot.path_index = slot.path_index + 1
+			local sq = start_query(slot.domain, paths[slot.path_index])
+			if sq then
+				slot.query = sq
+				return true
 			end
 		end
-		return nil, nil  -- still running
+		return false
 	end
 
-	local active_domains = {}  -- { [domain] = { sub_queries, domain_done } }
-	local domains_completed = {}
+	local active = {}
+	local next_index = 1
 	local delay = 50000000
-	local max_iter = 150
 	local iter = 0
-
-	while #pending_domains > 0 and #active_domains < MAX_CONCURRENT_DOMAINS do
-		local d = table.remove(pending_domains, 1)
-		local sqs = launch_domain(d)
-		if #sqs > 0 then
-			active_domains[d] = { sub_queries = sqs, domain_done = false }
-		else
-			domains_completed[d] = true
-			stream_line(json.stringify({ domain = d, success = false, response_time = 0, error = "Failed to launch" }))
-		end
-	end
 
 	while iter < max_iter do
 		iter = iter + 1
+		local can_launch = iter < max_iter
 
-		for d, ad in pairs(active_domains) do
-			if not ad.domain_done then
-				local first_success_result = nil
-				local last_failure_result = nil
-				local all_done = true
-
-				for _, sq in ipairs(ad.sub_queries) do
-					if not sq.done then
-						local rt, err = check_sub_query(sq)
-						if rt and not err then
-							first_success_result = { success = true, response_time = rt, error = "" }
-						elseif rt or err then
-							last_failure_result = { success = false, response_time = rt or 0, error = err or "No response" }
-						else
-							all_done = false
-						end
-					end
-				end
-
-				if first_success_result or all_done then
-					ad.domain_done = true
-					domains_completed[d] = true
-					kill_domain_queries(ad.sub_queries)
-
-					local result = first_success_result or last_failure_result or { success = false, response_time = 0, error = "No response" }
-					result.domain = d
-					stream_line(json.stringify(result))
-
-					while #pending_domains > 0 do
-						local next_d = table.remove(pending_domains, 1)
-						local sqs = launch_domain(next_d)
-						if #sqs > 0 then
-							active_domains[next_d] = { sub_queries = sqs, domain_done = false }
-							break
-						else
-							domains_completed[next_d] = true
-							stream_line(json.stringify({ domain = next_d, success = false, response_time = 0, error = "Failed to launch" }))
-						end
-					end
+		if can_launch then
+			while #active < MAX_CONCURRENT_DOMAINS and next_index <= #domain_list do
+				local d = domain_list[next_index]
+				next_index = next_index + 1
+				local slot = { domain = d, path_index = 0, query = nil }
+				if advance_slot(slot) then
+					active[#active + 1] = slot
+				else
+					stream_line(json.stringify({ domain = d, success = false, response_time = 0, error = "Failed to launch" }))
 				end
 			end
 		end
 
-		local all_done = true
-		for _, d in ipairs(domain_list) do
-			if not domains_completed[d] then all_done = false; break end
+		local still_active = {}
+		for _, slot in ipairs(active) do
+			local rt, err, code = check_query(slot.query)
+			if rt == nil and err == nil then
+				still_active[#still_active + 1] = slot
+			elseif rt and not err then
+				stream_line(json.stringify({ domain = slot.domain, success = true, response_time = rt, error = "" }))
+			elseif can_launch and code and code > 0 and advance_slot(slot) then
+				still_active[#still_active + 1] = slot
+			else
+				stream_line(json.stringify({ domain = slot.domain, success = false, response_time = rt or 0, error = err or "No response" }))
+			end
 		end
-		if all_done then break end
+		active = still_active
 
-		nixio.nanosleep(0, delay)
-		delay = math.min(delay * 2, 200000000)
+		if next_index > #domain_list and #active == 0 then
+			break
+		end
+		if can_launch then
+			nixio.nanosleep(0, delay)
+			delay = math.min(delay * 2, 200000000)
+		end
 	end
 
-	for d, ad in pairs(active_domains) do
-		if not domains_completed[d] then
-			kill_domain_queries(ad.sub_queries)
-			domains_completed[d] = true
-			stream_line(json.stringify({ domain = d, success = false, response_time = 0, error = "timeout" }))
+	if next_index <= #domain_list or #active > 0 then
+		for _, slot in ipairs(active) do
+			stop_query(slot.query)
+			stream_line(json.stringify({ domain = slot.domain, success = false, response_time = 0, error = "timeout" }))
 		end
-	end
-
-	for _, d in ipairs(pending_domains) do
-		stream_line(json.stringify({ domain = d, success = false, response_time = 0, error = "timeout" }))
+		for i = next_index, #domain_list do
+			stream_line(json.stringify({ domain = domain_list[i], success = false, response_time = 0, error = "timeout" }))
+		end
 	end
 end
 
@@ -7015,9 +6802,8 @@ local function fetch_oix_sub(token, select_profile, requested)
 end
 
 function oix_login()
-	HTTP.prepare_content("text/plain; charset=utf-8")
 	HTTP.header("Cache-Control", "no-store")
-	local token, err
+	local token, err, auth_failed
 	local suggest_node_filter = false
 	local google_code = HTTP.formvalue("google_code")
 	local input_token = HTTP.formvalue("token")
@@ -7028,51 +6814,59 @@ function oix_login()
 	if not refresh then
 		if (not google_code or google_code == "") and (not input_token or input_token == "")
 			and (not email or email == "" or not passwd or passwd == "") then
+			HTTP.prepare_content("text/plain; charset=utf-8")
 			stream_line('{"stage":"error","result":' .. json.stringify(luci.i18n.translate("email or passwd is wrong")) .. '}')
 			return
 		end
 		attempt = oix_begin_login(google_code, HTTP.formvalue("google_state"))
 		if not attempt or attempt.error then
 			local message = attempt and attempt.error or "Unable to save sign-in; check router storage and try again"
+			HTTP.prepare_content("text/plain; charset=utf-8")
 			stream_line(json.stringify({stage = "error", result = luci.i18n.translate(message)}))
 			return
 		end
 	end
+	if refresh then
+		token = fs.uci_get_config("config", "oix_token")
+		if not oix_valid_token(token) then
+			HTTP.status(401, "Unauthorized")
+			HTTP.prepare_content("application/json")
+			HTTP.write_json({status = "error", message = luci.i18n.translate("Sign-in token is invalid or expired, please sign in again")})
+			return
+		end
+	end
+	HTTP.prepare_content("text/plain; charset=utf-8")
 	local ready, core_err = oix_ensure_core()
 	if not ready then
 		stream_line('{"stage":"error","result":' .. json.stringify(luci.i18n.translate(core_err)) .. '}')
 		return
 	end
-	if refresh then
-		token = fs.uci_get_config("config", "oix_token")
-		if not oix_valid_token(token) then
-			stream_line(json.stringify({stage = "error", code = "auth", result = luci.i18n.translate("Sign-in token is invalid or expired, please sign in again")}))
-			return
+	if not refresh then
+		if google_code and google_code ~= "" then
+			stream_line('{"stage":"logging_in","text":"' .. luci.i18n.translate("Logging in...") .. '"}')
+			token, err, suggest_node_filter = oix_google_token(google_code, attempt.verifier)
+			if not token then
+				stream_line('{"stage":"error","result":' .. json.stringify(luci.i18n.translate(err)) .. '}')
+				return
+			end
+		elseif input_token and input_token ~= "" then
+			stream_line('{"stage":"logging_in","text":"' .. luci.i18n.translate("Logging in...") .. '"}')
+			token, err = oix_account_token(input_token)
+			if not token then
+				stream_line('{"stage":"error","result":' .. json.stringify(luci.i18n.translate(err)) .. '}')
+				return
+			end
+		else
+			stream_line('{"stage":"logging_in","text":"' .. luci.i18n.translate("Logging in...") .. '"}')
+			local reply = fs.oix_cli("login", {email = email, password = passwd})
+			if not reply or reply.error or not oix_valid_token(reply.token) then
+				local message = oix_cli_error(reply, "login failed")
+				stream_line('{"stage":"error","result":' .. json.stringify(luci.i18n.translate(message)) .. '}')
+				return
+			end
+			token = reply.token
+			suggest_node_filter = type(reply.account) == "table" and reply.account.suggest_node_filter == true
 		end
-	elseif google_code and google_code ~= "" then
-		stream_line('{"stage":"logging_in","text":"' .. luci.i18n.translate("Logging in...") .. '"}')
-		token, err, suggest_node_filter = oix_google_token(google_code, attempt.verifier)
-		if not token then
-			stream_line('{"stage":"error","result":' .. json.stringify(luci.i18n.translate(err)) .. '}')
-			return
-		end
-	elseif input_token and input_token ~= "" then
-		stream_line('{"stage":"logging_in","text":"' .. luci.i18n.translate("Logging in...") .. '"}')
-		token, err = oix_account_token(input_token)
-		if not token then
-			stream_line('{"stage":"error","result":' .. json.stringify(luci.i18n.translate(err)) .. '}')
-			return
-		end
-	else
-		stream_line('{"stage":"logging_in","text":"' .. luci.i18n.translate("Logging in...") .. '"}')
-		local reply = fs.oix_cli("login", {email = email, password = passwd})
-		if not reply or reply.error or not oix_valid_token(reply.token) then
-			local message = oix_cli_error(reply, "login failed")
-			stream_line('{"stage":"error","result":' .. json.stringify(luci.i18n.translate(message)) .. '}')
-			return
-		end
-		token = reply.token
-		suggest_node_filter = type(reply.account) == "table" and reply.account.suggest_node_filter == true
 	end
 	-- Authentication succeeds independently of downloading or activating a profile.
 	if not refresh then
@@ -7118,11 +6912,16 @@ function oix_login()
 	end
 	if code == "auth" then
 		local cleared, why = oix_clear_account(token)
-		if not cleared then code = why end
+		if cleared then auth_failed = true else code = why end
+	end
+	if auth_failed then
+		warning = warning or "Sign-in token is invalid or expired, please sign in again"
+		stream_line(json.stringify({stage = "error", result = luci.i18n.translate(warning)}))
+		return
 	end
 	if code == "session_changed" then warning = "Sign-in changed; please retry the subscription update" end
 	if code == "storage" then warning = "Save failed" end
-	if code == "auth" or code == "session_changed" or code == "storage" then
+	if code == "session_changed" or code == "storage" then
 		stream_line(json.stringify({stage = "error", code = code, result = luci.i18n.translate(warning)}))
 		return
 	end
@@ -7254,7 +7053,7 @@ local function oix_usage_day(seconds)
 end
 
 function oix_info()
-	local result, code, message = "error", nil, nil
+	local result, code, message, auth = "error", nil, nil, false
 	local path = "/tmp/oix_info"
 	local token, seat, info, cached_at
 	local fresh = false
@@ -7277,7 +7076,9 @@ function oix_info()
 		if not info or info.usage_day ~= day or requested < cached_at or cached_at <= 0 or requested - cached_at >= 900 then
 			local reply = oix_ensure_core() and fs.oix_cli("info", {token = token})
 			if reply and reply.code == "auth" then
-				if oix_clear_account(token) then code, message = "auth", reply.error end
+				if oix_clear_account(token) then
+					auth, message = true, reply.error or "Sign-in token is invalid or expired, please sign in again"
+				end
 				info = nil
 			elseif not oix_with_google_flow(function()
 				if not oix_same_plan(token, seat) then return false end
@@ -7332,8 +7133,15 @@ function oix_info()
 			end
 		end
 	else
-		code = "auth"
+		auth = true
 		message = "Sign-in token is invalid or expired, please sign in again"
+	end
+	if auth then
+		HTTP.status(401, "Unauthorized")
+		HTTP.prepare_content("application/json")
+		HTTP.header("Cache-Control", "no-store")
+		HTTP.write_json({status = "error", message = luci.i18n.translate(message)})
+		return
 	end
 	HTTP.prepare_content("application/json")
 	HTTP.header("Cache-Control", "no-store")
@@ -7341,7 +7149,7 @@ function oix_info()
 end
 
 function oix_checkin()
-	local info, result, code
+	local info, result, auth_message
 	local path = "/tmp/oix_checkin"
 	local token = fs.uci_get_config("config", "oix_token")
 	local multiple = fs.uci_get_config("config", "oix_checkin_multiple") or 1
@@ -7352,7 +7160,9 @@ function oix_checkin()
 		if uci:get("openclash", "config", "oix_token") ~= token then
 			info = "error"
 		elseif reply and reply.code == "auth" then
-			if oix_clear_account(token) then code = "auth" end
+			if oix_clear_account(token) then
+				auth_message = reply.error or "Sign-in token is invalid or expired, please sign in again"
+			end
 			info = {msg = reply.error}
 		elseif not ready then
 			info = {msg = luci.i18n.translate(core_err)}
@@ -7370,10 +7180,16 @@ function oix_checkin()
 		end
 		result = info
 	else
-		result = "error"
+		auth_message = "Sign-in token is invalid or expired, please sign in again"
+	end
+	if auth_message then
+		HTTP.status(401, "Unauthorized")
+		HTTP.prepare_content("application/json")
+		HTTP.write_json({status = "error", message = luci.i18n.translate(auth_message)})
+		return
 	end
 	HTTP.prepare_content("application/json")
-	HTTP.write_json({result = result, code = code})
+	HTTP.write_json({result = result})
 end
 
 -- client access control: device list, per-client stats, access list hot updates, DNS hijack switch
