@@ -58,11 +58,17 @@ var ocLang = window.ocLang || '';
     function ocDebounce(fn, delay) {
         var timer = null;
         return function(btn) {
+            if (!ApiCredentialManager.requireValid()) return false;
             var key = btn.id || btn.value;
             if (timer) clearTimeout(timer);
             btn.disabled = true;
             timer = setTimeout(function() {
-                try { fn(btn); } finally { timer = null; }
+                timer = null;
+                if (!ApiCredentialManager.requireValid()) {
+                    btn.disabled = false;
+                    return;
+                }
+                fn(btn);
             }, delay || 300);
             return false;
         };
@@ -418,6 +424,13 @@ var ocLang = window.ocLang || '';
             for (var i = 0; i < types.length; i++) {
                 this.closeConnection(types[i]);
             }
+            if (this.pendingReconnect) {
+                var pending = Object.keys(this.pendingReconnect);
+                for (var j = 0; j < pending.length; j++) {
+                    clearTimeout(this.pendingReconnect[pending[j]]);
+                    delete this.pendingReconnect[pending[j]];
+                }
+            }
         },
 
         handleMessage: function(type, event) {
@@ -440,10 +453,9 @@ var ocLang = window.ocLang || '';
 
         handleOpen: function(type, event) {
             var connection = this.connections[type];
-            if (connection) {
-                connection.state = this.connectionStates.CONNECTED;
-                connection.lastActivity = Date.now();
-            }
+            if (!connection) return;
+            connection.state = this.connectionStates.CONNECTED;
+            connection.lastActivity = Date.now();
             this.reconnectAttempts[type] = 0;
             if (typeof StatsWSMeta !== 'undefined') StatsWSMeta.retryAfter = 0;
             this.startHeartbeat(type);
@@ -485,6 +497,7 @@ var ocLang = window.ocLang || '';
         },
 
         scheduleReconnect: function(type) {
+            if (!ApiCredentialManager.isValid()) return;
             var self = this;
             var connection = this.connections[type];
 
@@ -1139,7 +1152,7 @@ var ocLang = window.ocLang || '';
         },
 
         switchToConfigByIndex: function(index) {
-            if (!ApiCredentialManager.isValid()) return false;
+            if (!ApiCredentialManager.requireValid()) return false;
             if (this.configList.length === 0) {
                 return false;
             }
@@ -1334,18 +1347,6 @@ var ocLang = window.ocLang || '';
                 try {
                     parsedData = JSON.parse(cachedData);
 
-                    if (parsedData && parsedData.providers) {
-                        if (parsedData.providers.length > 0) {
-                            if (this.currentConfigFile === requestConfigFile) {
-                                this.displaySubscriptionInfo(parsedData);
-                            }
-                        } else {
-                            if (this.currentConfigFile === requestConfigFile) {
-                                this.showNoInfo();
-                            }
-                        }
-                    }
-
                     if (parsedData && parsedData.get_time && !force) {
                         var currentTime = Math.floor(Date.now() / 1000);
                         var cacheTime = parseInt(parsedData.get_time);
@@ -1362,9 +1363,22 @@ var ocLang = window.ocLang || '';
                 }
             }
 
+            var cachedHasData = !!(parsedData && parsedData.providers && parsedData.providers.length > 0);
             if (!ApiCredentialManager.isValid()) {
-                this.restoreLoadingSnapshot();
+                if (this.loadingSnapshot) {
+                    this.restoreLoadingSnapshot();
+                    return;
+                }
+                if (this.lastRenderedData && this.renderedConfigFile === requestConfigFile) return;
+                if (this.currentConfigFile === requestConfigFile) {
+                    if (cachedHasData) this.displaySubscriptionInfo(parsedData);
+                    else if (parsedData && parsedData.providers) this.showNoInfo();
+                }
                 return;
+            }
+            if (this.currentConfigFile === requestConfigFile) {
+                if (cachedHasData) this.displaySubscriptionInfo(parsedData);
+                else if (parsedData && parsedData.providers) this.showNoInfo();
             }
 
             if (shouldFetchNew) {
@@ -1736,8 +1750,17 @@ var ocLang = window.ocLang || '';
         },
 
         handleError: function(status, skipRetry) {
+            if (!ApiCredentialManager.isValid()) {
+                this.retryCount = 0;
+                this.restoreLoadingSnapshot();
+                return;
+            }
             if (skipRetry || this.retryCount >= this.maxRetries) {
                 this.retryCount = 0;
+                if (!skipRetry && this.lastRenderedData && this.renderedConfigFile === this.currentConfigFile) {
+                    this.displaySubscriptionInfo(this.lastRenderedData);
+                    return;
+                }
                 var fail_info = (status && status.providers) ? status : {providers: [], get_time: Math.floor(Date.now() / 1000)};
                 if (this.currentConfigFile) {
                     var errFilename = (this.currentConfigFile || '').split('/').pop();
@@ -2675,7 +2698,7 @@ var ocLang = window.ocLang || '';
         },
 
         switchSetting: function(setting, value, endpoint, additionalParams) {
-            if (!ApiCredentialManager.isValid()) return false;
+            if (!ApiCredentialManager.requireValid()) return false;
             var operationKey = setting + '_' + value;
 
             if (this.pendingSettings.has(setting)) {
@@ -3839,7 +3862,7 @@ var ocLang = window.ocLang || '';
 
         // the flag lives in the router's device meta file so every browser sees the same order
         togglePin: function(d, btn) {
-            if (!ApiCredentialManager.isValid()) return;
+            if (!ApiCredentialManager.requireValid()) return;
             if (!d || !d.mac) return;
             var self = this;
             var next = !d.pin;
@@ -4288,7 +4311,7 @@ var ocLang = window.ocLang || '';
         },
 
         rescan: function(btn) {
-            if (!ApiCredentialManager.isValid()) return;
+            if (!ApiCredentialManager.requireValid()) return;
             var self = this;
             if (btn) btn.classList.add('ac-working');
             this.kickStats();
@@ -4314,7 +4337,7 @@ var ocLang = window.ocLang || '';
         },
 
         setDevice: function(key, dir) {
-            if (!ApiCredentialManager.isValid()) return;
+            if (!ApiCredentialManager.requireValid()) return;
             if (!this.canControl()) return;
             var d = this.deviceByKey(key);
             if (!d || d.dir === dir) return;
@@ -4353,7 +4376,7 @@ var ocLang = window.ocLang || '';
         },
 
         setAll: function(dir) {
-            if (!ApiCredentialManager.isValid()) return;
+            if (!ApiCredentialManager.requireValid()) return;
             if (!this.canControl()) return;
             var self = this;
             var btn = document.getElementById(dir === 'proxy' ? 'ac-all-proxy' : 'ac-all-direct');
@@ -4391,7 +4414,7 @@ var ocLang = window.ocLang || '';
         },
 
         switchDns: function() {
-            if (!ApiCredentialManager.isValid()) return;
+            if (!ApiCredentialManager.requireValid()) return;
             var self = this;
             var btn = document.getElementById('ac-warn-fix-btn');
             if (!btn || btn.classList.contains('ac-working')) return;
@@ -4977,7 +5000,7 @@ var ocLang = window.ocLang || '';
         },
 
         saveRename: function() {
-            if (!ApiCredentialManager.isValid()) return;
+            if (!ApiCredentialManager.requireValid()) return;
             var d = this.renaming;
             if (!d) return;
             var self = this;
@@ -4998,7 +5021,7 @@ var ocLang = window.ocLang || '';
         },
 
         restoreAuto: function() {
-            if (!ApiCredentialManager.isValid()) return;
+            if (!ApiCredentialManager.requireValid()) return;
             var d = this.renaming;
             if (!d) return;
             var self = this;
@@ -5366,7 +5389,33 @@ var ocLang = window.ocLang || '';
         }
     };
 
+    if (typeof ApiCredentialManager.onInvalid === 'function') {
+        ApiCredentialManager.onInvalid(function() {
+            WSManager.closeAll();
+            StatsWSMeta.protocol = null;
+            SystemStatusManager.stop();
+            SystemStatusManager.retryCount = 0;
+            SystemStatusManager.cpuTicks = 0;
+            SystemStatusManager.cpuTime = 0;
+            ['cpu_t', 'load_a'].forEach(function(id) {
+                var el = document.getElementById(id);
+                if (el) el.innerHTML = ocStatHtml('--');
+            });
+            StatsChart.feed('cpu', null);
+            StatsChart.feed('load', null);
+            NetworkStatsManager.stop();
+            NetworkStatsManager.handleError();
+            StatsChart.updateLegendValues();
+        });
+    }
+
     function syncDataSource(skipConnect) {
+        if (!ApiCredentialManager.isValid()) {
+            SystemStatusManager.stop();
+            NetworkStatsManager.stop();
+            WSManager.closeAll();
+            return;
+        }
         var status = StateManager.current_status;
         var req = (typeof StatsChart !== 'undefined' && StatsChart.requiredSources) ? StatsChart.requiredSources() : { ws: [], sys: true };
         var wantsStats = !!(status && status.clash && status.daip && (StatsChart.view === 'cards' || req.ws.length > 0));
@@ -5732,7 +5781,7 @@ var ocLang = window.ocLang || '';
     }
 
     function switch_rule_mode(value) {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         return SettingsManager.switchSetting(
             'rule_mode',
             value,
@@ -5762,7 +5811,7 @@ var ocLang = window.ocLang || '';
     }
 
     function switch_run_mode(value) {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         LogManager.startSettingLog('<%:Saving...%>', 'init');
         return SettingsManager.switchSetting(
             'run_mode',
@@ -5791,7 +5840,7 @@ var ocLang = window.ocLang || '';
     }
 
     function switch_dns_mode(value) {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         var opKey = 'dns_mode_' + value;
         if (SettingsManager.isPending('dns_mode') || value === currentDnsMode) {
             return false;
@@ -5926,7 +5975,7 @@ var ocLang = window.ocLang || '';
     }
 
     var b_flush_dns_cache = debounceButton(function(btn) {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         var originalValue = btn.value;
         btn.disabled = true;
         btn.value = '<%:Flushing...%> ';
@@ -5946,7 +5995,7 @@ var ocLang = window.ocLang || '';
     });
 
     var b_reload_firewall = debounceButton(function(btn) {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         var originalValue = btn.value;
         btn.disabled = true;
         btn.value = '<%:Reloading...%>';
@@ -5964,7 +6013,7 @@ var ocLang = window.ocLang || '';
     });
 
     var b_close_all_connection = debounceButton(function(btn) {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         var originalValue = btn.value;
         btn.disabled = true;
         btn.value = '<%:Reloading...%>';
@@ -6155,7 +6204,7 @@ var ocLang = window.ocLang || '';
     }
 
     function switch_oc_setting_oversea(value) {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         LogManager.startSettingLog('<%:Saving...%>', 'view');
         return SettingsManager.switchSetting(
             'oversea',
@@ -6189,7 +6238,7 @@ var ocLang = window.ocLang || '';
     }
 
     function generatePacConfig() {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         if (StateManager.current_status.daip) {
             var currentUrl = {
                 protocol: window.location.protocol,
@@ -6327,7 +6376,7 @@ var ocLang = window.ocLang || '';
     }
 
     function switchConfig() {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         var currentConfig = ConfigFileManager.getSelectedConfig();
         if (!currentConfig) {
             ocAlert('<%:Please select a config file first%>');
@@ -6365,7 +6414,7 @@ var ocLang = window.ocLang || '';
     }
 
     function updateConfig() {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         var currentConfig = ConfigFileManager.getSelectedConfig();
         if (!currentConfig) {
             ocAlert('<%:Please select a config file first%>');
@@ -6426,7 +6475,7 @@ var ocLang = window.ocLang || '';
     }
 
     function restartCore() {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         var currentConfig = ConfigFileManager.getCurrentConfig() || ConfigFileManager.getSelectedConfig();
         if (!currentConfig) {
             ocAlert('<%:Please select a config file first%>');
@@ -6486,7 +6535,7 @@ var ocLang = window.ocLang || '';
     }
 
     function refreshSubscriptionInfo() {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         var currentConfig = ConfigFileManager.getSelectedConfig();
         if (!currentConfig) {
             ocAlert('<%:Please select a config file first%>');
@@ -6504,6 +6553,7 @@ var ocLang = window.ocLang || '';
     // editor scripts can fail silently or come from a stale cache: probe the global,
     // retry once cache-busted, then tell the user
     function requireEditorScript(script, globalName, cb) {
+        if (!ApiCredentialManager.requireValid()) return;
         var settled = false;
         var ready = function() { return typeof window[globalName] !== 'undefined'; };
         var url = function(bust) { return ocJsUrl(script) + (bust ? '&ocbust=' + Date.now() : ''); };
@@ -6516,15 +6566,19 @@ var ocLang = window.ocLang || '';
         setTimeout(function() {
             done();
             if (settled) return;
+            if (!ApiCredentialManager.requireValid()) return;
             ocRequireScript(url(true), done);
             setTimeout(function() {
                 done();
-                if (!settled) ocAlert('<%:Failed to load the interface, please refresh the page and try again%>');
+                if (settled) return;
+                if (!ApiCredentialManager.requireValid()) return;
+                ocAlert('<%:Failed to load the interface, please refresh the page and try again%>');
             }, 5000);
         }, 1500);
     }
 
     function setSubscriptionUrl() {
+        if (!ApiCredentialManager.requireValid()) return false;
         var currentConfig = ConfigFileManager.getSelectedConfig();
         if (!currentConfig) {
             ocAlert('<%:Please select a config file first%>');
@@ -6549,6 +6603,7 @@ var ocLang = window.ocLang || '';
     }
 
     function uploadConfig() {
+        if (!ApiCredentialManager.requireValid()) return false;
         requireEditorScript('config_upload.js', 'ConfigUploader', function() {
             if (typeof ConfigUploader !== 'undefined' && ConfigUploader.show) {
                 ConfigUploader.show("ConfigFileManager.refreshConfigList()");
@@ -6563,6 +6618,7 @@ var ocLang = window.ocLang || '';
     var restoreBackupInput = null;
 
     function restoreBackupFile() {
+        if (!ApiCredentialManager.requireValid()) return false;
         if (!restoreBackupInput) {
             restoreBackupInput = document.createElement('input');
             restoreBackupInput.type = 'file';
@@ -6606,6 +6662,7 @@ var ocLang = window.ocLang || '';
     }
 
     function showConfigSummary() {
+        if (!ApiCredentialManager.requireValid()) return false;
         var currentConfig = ConfigFileManager.getSelectedConfig();
         if (!currentConfig) {
             ocAlert('<%:Please select a config file first%>');
@@ -6630,13 +6687,14 @@ var ocLang = window.ocLang || '';
     }
 
     function ocOpenCoreStartFlow() {
+        if (!ApiCredentialManager.requireValid()) return false;
         requireEditorScript('config_upload.js', 'CoreStartFlow', function() {
             if (typeof CoreStartFlow !== 'undefined' && CoreStartFlow.view) CoreStartFlow.view();
         });
     }
 
     function editSubscribe() {
-        if (!ApiCredentialManager.isValid()) return false;
+        if (!ApiCredentialManager.requireValid()) return false;
         var currentConfig = ConfigFileManager.getSelectedConfig();
         if (!currentConfig) {
             ocAlert('<%:Please select a config file first%>');
@@ -6671,6 +6729,7 @@ var ocLang = window.ocLang || '';
     }
 
     function editConfig() {
+        if (!ApiCredentialManager.requireValid()) return false;
         var currentConfig = ConfigFileManager.getSelectedConfig();
         if (!currentConfig) {
             ocAlert('<%:Please select a config file first%>');
@@ -6694,6 +6753,7 @@ var ocLang = window.ocLang || '';
     }
 
     function editOverwrite() {
+        if (!ApiCredentialManager.requireValid()) return false;
         if (typeof ConfigEditor !== 'undefined' && ConfigEditor.showOverwrite) {
             ConfigEditor.showOverwrite();
         } else {
